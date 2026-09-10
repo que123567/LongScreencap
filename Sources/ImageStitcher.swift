@@ -36,18 +36,34 @@ func displacement(_ old: [UInt8], _ new: [UInt8], height: Int) -> Int? {
     let stationary = rows.map { rowError(old,$0,new,$0) }.reduce(0,+) / Double(rows.count)
     if stationary < 0.6 { return 0 }
     let detailed = (0..<height).map { rowDetail(new,$0) > 12 }
+    // Reuse scratch space across candidate shifts. The score and acceptance
+    // thresholds stay identical; only temporary allocations are removed.
+    var errors: [Double] = []
+    errors.reserveCapacity(128)
     func score(_ d: Int, coarse: Bool = false) -> Double {
-        let candidates = stride(from: 4, to: height-d-4, by: max(1,(height-d)/(coarse ? 12 : 90))).filter { detailed[$0] }
-        guard candidates.count >= (coarse ? 2 : 8) else { return .infinity }
-        let errors = candidates.map { rowError(old,$0+d,new,$0) }.sorted()
+        errors.removeAll(keepingCapacity:true)
+        for row in stride(from:4,to:height-d-4,by:max(1,(height-d)/(coarse ? 12 : 90))) where detailed[row] {
+            errors.append(rowError(old,row+d,new,row))
+        }
+        guard errors.count >= (coarse ? 2 : 8) else { return .infinity }
+        errors.sort()
         // Require almost all textured overlap to agree; ignore minor rendering noise.
         let count = max(coarse ? 2 : 8, errors.count * 9 / 10)
         return errors.prefix(count).reduce(0,+) / Double(count)
     }
     // Shortlist with sparse rows, then verify with the original dense score.
     let maxShift = height - max(32, height/20)
-    let shortlist = (1...maxShift).map { ($0,score($0,coarse:true)) }
-        .sorted { $0.1 < $1.1 }.prefix(24)
+    // Keep only the best 24 instead of allocating and sorting every shift.
+    // Insert after ties to preserve the original ascending-shift tie order.
+    var shortlist: [(Int,Double)] = []
+    shortlist.reserveCapacity(25)
+    for d in 1...maxShift {
+        let value = score(d,coarse:true)
+        if shortlist.count == 24 && value >= shortlist[23].1 { continue }
+        let index = shortlist.firstIndex { value < $0.1 } ?? shortlist.count
+        shortlist.insert((d,value),at:index)
+        if shortlist.count > 24 { shortlist.removeLast() }
+    }
     let scores = shortlist.map { ($0.0,score($0.0)) }
     guard let best = scores.min(by: {$0.1 < $1.1}), best.1 < 5, best.1 < stationary*0.5 else { return nil }
     let alternative = scores.filter { abs($0.0-best.0) > 3 }.map { $0.1 }.min() ?? .infinity
@@ -96,4 +112,3 @@ func capturePixelCrop(_ crop: CGRect, window: CGSize, pixels: CGSize) -> CGRect 
     let x = (crop.minX*sx).rounded(), y = (crop.minY*sy).rounded()
     return CGRect(x:x,y:y,width:(crop.maxX*sx).rounded()-x,height:(crop.maxY*sy).rounded()-y)
 }
-

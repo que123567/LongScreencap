@@ -108,3 +108,75 @@ let integralCrop = capturePixelCrop(CGRect(x:0,y:20.25,width:100,height:80.5),wi
 let croppedWindow = fullWindow.cropping(to:integralCrop)!
 assert(pixels(croppedWindow) == pixels(document(41,height:161)), "Crop must preserve every selected pixel without adding border rows")
 print("PASS: fractional selection converted to exact pixels without border rows")
+
+// Check full-width source bytes too: the matcher downsamples horizontally, so
+// comparing only pixels() could miss damage to individual original columns.
+func sourceBytes(_ image: CGImage) -> [UInt8] {
+    let data = image.dataProvider!.data! as Data
+    return (0..<image.height).flatMap { row in
+        Array(data[(row*image.bytesPerRow)..<(row*image.bytesPerRow+image.width*4)])
+    }
+}
+assert(longParts.flatMap { sourceBytes($0) } == sourceBytes(document(0,height:6600)),
+       "Every original pixel, including edge columns, must survive append")
+print("PASS: full-resolution 6600 px reconstruction including both edge columns")
+
+// Ambiguous content must never produce an invented positive displacement.
+let blank = [UInt8](repeating:255,count:300*sampleWidth*4)
+let darkerBlank = [UInt8](repeating:200,count:300*sampleWidth*4)
+assert(displacement(blank,blank,height:300) == 0)
+assert(displacement(blank,darkerBlank,height:300) == nil)
+func repeatingRows(_ offset: Int) -> [UInt8] {
+    let source = pixels(document(0))
+    return (0..<300).flatMap { y in
+        let row = (y+offset)%20
+        return Array(source[(row*sampleWidth*4)..<((row+1)*sampleWidth*4)])
+    }
+}
+assert(displacement(repeatingRows(0),repeatingRows(7),height:300) == nil,
+       "Periodic rows have multiple equally plausible seams")
+assert(displacement(pixels(document(83)),pixels(document(0)),height:300) == nil,
+       "Backward scrolling must not append forward content")
+print("PASS: blank changes, repeated patterns and backward scrolling rejected")
+
+// Small RGB rendering noise should preserve a strong match; widespread changes
+// must fail the stability check. Alpha is deliberately left unchanged.
+var noisy = pixels(document(83))
+for i in noisy.indices where i%4 != 3 { noisy[i] = UInt8(min(255,Int(noisy[i])+1)) }
+assert(displacement(pixels(document(0)),noisy,height:300) == 83)
+var changed = pixels(document(0))
+for i in 0..<(150*sampleWidth*4) { changed[i] = 255 }
+assert(!framesAgree(pixels(document(0)),changed,height:300))
+print("PASS: slight rendering noise accepted and large changed area rejected")
+
+let validData = pixels(document(0))
+assert(displacement([],[],height:0) == nil)
+assert(displacement(validData,Array(validData.dropLast()),height:300) == nil)
+assert(displacement(validData,validData,height:32) == nil)
+assert(!framesAgree(validData,Array(validData.dropLast()),height:300))
+var rejectedParts = [document(0)]
+let originalBytes = sourceBytes(rejectedParts[0])
+for shift in [-1,0,300,301] {
+    assert(!appendFrame(document(20),shift:shift,parts:&rejectedParts))
+}
+let narrow = document(20).cropping(to:CGRect(x:0,y:0,width:199,height:300))!
+assert(!appendFrame(narrow,shift:20,parts:&rejectedParts))
+var emptyParts: [CGImage] = []
+assert(!appendFrame(document(20),shift:20,parts:&emptyParts))
+assert(emptyParts.isEmpty && rejectedParts.count == 1 && sourceBytes(rejectedParts[0]) == originalBytes)
+print("PASS: malformed inputs and rejected appends leave existing content intact")
+
+// Exactly 32 rows of overlap is allowed for a 300-row viewport; one fewer isn't.
+assert(displacement(pixels(document(0)),pixels(document(268)),height:300) == 268)
+assert(displacement(pixels(document(0)),pixels(document(269)),height:300) == nil)
+var boundedRecovery = ScrollRecovery(fraction:0.85)
+boundedRecovery.recovered()
+assert(boundedRecovery.fraction == 0.85, "Success without recovery must retain user distance")
+for _ in 0..<12 {
+    assert(boundedRecovery.backtrackFraction() != nil)
+    boundedRecovery.recovered()
+}
+assert(boundedRecovery.fraction == 0.25 && boundedRecovery.attempts == 0)
+assert(windowCrop(selection:targetBounds,window:targetBounds) == CGRect(origin:.zero,size:targetBounds.size))
+assert(windowCrop(selection:CGRect(x:-1400,y:180,width:0,height:100),window:targetBounds) == nil)
+print("PASS: exact overlap boundary, recovery distance floor and selection edges")
