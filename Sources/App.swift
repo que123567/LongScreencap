@@ -13,11 +13,12 @@ import Carbon
     var distanceView: NSView!
     var hud: HUDWindow?
     var hudStatus: NSTextField!, hudProgress: NSTextField!, hudThumb: NSImageView!, hudPlaceholder: NSTextField!
+    // 按钮栈和缩略图盒高度约束：窗口随缩略图增高时用来保证按钮始终可见。
+    var hudButtons: NSStackView!, hudThumbHeight: NSLayoutConstraint?
     var previewWindow: NSPanel?, previewImage: NSImageView?, previewScroll: NSScrollView?, previewSizeLabel: NSTextField!
     var statusHeader: NSMenuItem?
     var captureScreenFrame = NSRect.zero
-    var discardPending = false, undoPending = false
-    var pixelHistory: [[UInt8]] = []
+    var discardPending = false
     var lastThumb: Date?
     var distanceSlider: NSSlider!
     var distanceLabel: NSTextField!
@@ -25,18 +26,24 @@ import Carbon
     var automatic = true
     var overlays: [NSWindow] = []
     var task: Task<Void, Never>?, filter: SCContentFilter?, config: SCStreamConfiguration?
-    // 完整首帧 + 新增条带；previous 仅在成功拼接后推进。
-    var parts: [CGImage] = [], previous: [UInt8]?, totalHeight = 0
-    var item: NSStatusItem!, capturing = false
+    // 延迟提交尾帧的拼接组装器 + 缓存的完整合成图；previous 仅在成功拼接后推进。
+    var stitcher = StitchAssembler(), previous: [UInt8]?, totalHeight = 0
+    var cachedStitchedImage: CGImage?
+    var hasCapture: Bool { !stitcher.isEmpty }
+    var item: NSStatusItem!
     var scrollPoint = CGPoint.zero
     var targetApp: NSRunningApplication?
     var startHotKey: EventHotKeyRef?
     var hotKey: EventHotKeyRef?
     var escapeHotKey: EventHotKeyRef?
     var stopReason = ""
-    // 生命周期：框选 → 采集中 → 停止清理 → 空闲/等待保存。
-    var selecting = false
-    var stopping = false
+    // 生命周期：空闲/等待保存 → 框选 → 采集中 → 停止清理 → 空闲。
+    // 单一枚举代替多个布尔，非法组合（框选中又在停止清理）在编译期就无法表示。
+    enum Phase { case idle, selecting, capturing, stopping }
+    var phase: Phase = .idle
+    var capturing: Bool { phase == .capturing }
+    var selecting: Bool { phase == .selecting }
+    var stopping: Bool { phase == .stopping }
 
 
     /// 恢复设置并注册快捷键；事件 ID 区分开始和停止，不能将所有按键都当作停止。
@@ -48,7 +55,6 @@ import Carbon
         let menu = NSMenu(); let appMenu = NSMenu(); appMenu.addItem(withTitle: "退出LongScreencap", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let root = NSMenuItem(); root.submenu = appMenu; menu.addItem(root); NSApp.mainMenu = menu
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = ""
         item.button?.image = menuBarIcon()
         item.button?.imagePosition = .imageOnly
         item.button?.setAccessibilityLabel("LongScreencap 截图菜单")
@@ -67,11 +73,17 @@ import Carbon
                 if key.id == 3 {
                     owner.item.menu?.cancelTracking()
                     owner.selectArea()
-                } else if owner.capturing { owner.stopReason = "已按快捷键停止"; owner.finish() }
+                } else {
+                    // 停止热键随前台应用动态注册/注销；这里是注销竞态的兜底，
+                    // 按键已被 Carbon 消费，切走目标应用时不响应也不转发。
+                    guard owner.capturing else { return }
+                    if let target = owner.targetApp,
+                       NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier { return }
+                    owner.stopReason = "已按快捷键停止"; owner.finish()
+                }
             }
             return noErr
         }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), nil)
-        RegisterEventHotKey(UInt32(kVK_ANSI_X), UInt32(cmdKey | shiftKey), EventHotKeyID(signature: 0x4C534352, id: 1), GetApplicationEventTarget(), 0, &hotKey)
         let shortcutResult = RegisterEventHotKey(UInt32(kVK_ANSI_9), UInt32(cmdKey | shiftKey), EventHotKeyID(signature:0x4C534352,id:3), GetApplicationEventTarget(), 0, &startHotKey)
         if shortcutResult != noErr { setStatus("⌘⇧9 注册失败，可能已被其他应用占用；仍可从菜单开始。") }
         buildStatusMenu()

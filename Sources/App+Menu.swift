@@ -28,6 +28,36 @@ extension App {
         buildStatusMenu()
     }
 
+    @objc func openAccessibilitySettings() {
+        if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func openScreenCaptureSettings() {
+        if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // 截取中或已有未保存结果时，退出前弹确认；两个 quit 菜单项都经此代理。
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let title: String, detail: String
+        if capturing || stopping {
+            title = "正在截取长截图"; detail = "退出将丢弃当前进度，确定退出？"
+        } else if hasCapture {
+            title = "截图尚未保存"; detail = "退出将丢弃已截取的图片，确定退出？"
+        } else {
+            return .terminateNow
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title; alert.informativeText = detail
+        alert.addButton(withTitle:"退出")
+        alert.addButton(withTitle:"取消")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
+
     // Share status between the menu, tooltip and capture HUD.
     func setStatus(_ text: String) {
         statusText = text
@@ -39,7 +69,7 @@ extension App {
 
     func statusMenuHeader() -> String {
         if capturing { return "截取中 · \(totalHeight) px · Esc/⌘⇧X 停止" }
-        if !parts.isEmpty { return "已截取 \(totalHeight) px · 未保存" }
+        if hasCapture { return "已截取 \(totalHeight) px · 未保存" }
         return "LongScreencap"
     }
 
@@ -59,9 +89,8 @@ extension App {
         menu.addItem(.separator())
         if capturing {
             action("停止并预览…", #selector(finish))
-            action("撤销上一帧", #selector(undoLastFrame))
             action("放弃截图", #selector(discard))
-        } else if !parts.isEmpty {
+        } else if hasCapture {
             action("查看截图…", #selector(showPreview), enabled:!stopping)
             action("保存 PNG…", #selector(save), enabled:!stopping)
             action("放弃截图", #selector(discard), enabled:!stopping)
@@ -78,7 +107,7 @@ extension App {
         if automatic {
             // Fresh custom controls on every rebuild: old menu items must not detach reused views.
             distanceView = NSView(frame:NSRect(x:0,y:0,width:280,height:48))
-            distanceLabel = NSTextField(labelWithString:"滚动距离：\(Int(scrollFraction*100))%")
+            distanceLabel = NSTextField(labelWithString:"每次滚动距离：选区高度的 \(Int(scrollFraction*100))%")
             distanceLabel.frame = NSRect(x:18,y:27,width:248,height:18)
             distanceView.addSubview(distanceLabel)
             distanceSlider = NSSlider(value:scrollFraction*100,minValue:25,maxValue:85,target:self,action:#selector(changeDistance))
@@ -97,6 +126,13 @@ extension App {
             entry.state = frameRate == fps ? .on : .off; choices.addItem(entry)
         }
         rate.submenu = choices; menu.addItem(rate)
+        // 权限直达：只打开系统设置对应面板，绝不主动请求授权。
+        if automatic && !AXIsProcessTrusted() {
+            action("需要辅助功能权限 · 打开系统设置…", #selector(openAccessibilitySettings))
+        }
+        if !CGPreflightScreenCaptureAccess() {
+            action("需要屏幕录制权限 · 打开系统设置…", #selector(openScreenCaptureSettings))
+        }
         menu.addItem(.separator())
         let info = NSMenuItem(title:String(statusText.prefix(28)),action:nil,keyEquivalent:"")
         info.isEnabled = false; info.toolTip = statusText; statusInfo = info; menu.addItem(info)
