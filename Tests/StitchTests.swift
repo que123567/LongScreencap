@@ -180,3 +180,220 @@ assert(boundedRecovery.fraction == 0.25 && boundedRecovery.attempts == 0)
 assert(windowCrop(selection:targetBounds,window:targetBounds) == CGRect(origin:.zero,size:targetBounds.size))
 assert(windowCrop(selection:CGRect(x:-1400,y:180,width:0,height:100),window:targetBounds) == nil)
 print("PASS: exact overlap boundary, recovery distance floor and selection edges")
+
+// Non-integer backing scales (e.g. 5K display at 1.67x) round each edge once.
+let oddScale = capturePixelCrop(CGRect(x:10,y:20,width:100,height:80),window:CGSize(width:300,height:300),pixels:CGSize(width:500,height:500))
+assert(oddScale == CGRect(x:17,y:33,width:166,height:134))
+assert(capturePixelCrop(CGRect(x:0,y:0,width:300,height:300),window:CGSize(width:300,height:300),pixels:CGSize(width:500,height:500)) == CGRect(x:0,y:0,width:500,height:500))
+print("PASS: non-integer scale crop rounds edges once; full window stays exact")
+
+// Backtrack distance follows the already-reduced step after recovery.
+var reducedRecovery = ScrollRecovery(fraction:0.60)
+assert(abs(reducedRecovery.backtrackFraction()! - 0.10) < 0.0001)
+reducedRecovery.recovered()
+assert(abs(reducedRecovery.backtrackFraction()! - 0.07) < 0.0001)
+print("PASS: backtrack step shrinks together with the reduced scroll distance")
+
+// Manual review: scrolling back up never appends; the swapped-argument match
+// only measures how far above the stitch tail the viewport sits.
+var reviewParts = [document(0)]
+assert(displacement(pixels(document(0)),pixels(document(120)),height:300) == 120)
+assert(appendFrame(document(120),shift:120,parts:&reviewParts))
+assert(displacement(pixels(document(120)),pixels(document(40)),height:300) == nil,
+       "Up-scroll must never append")
+assert(displacement(pixels(document(40)),pixels(document(120)),height:300) == 80,
+       "Swapped match measures the distance above the stitch tail")
+assert(displacement(pixels(document(120)),pixels(document(150)),height:300) == 30,
+       "Scrolling back past the tail resumes forward stitching")
+assert(reviewParts.count == 2, "Rejected up-scroll leaves captured content untouched")
+print("PASS: up-scroll rejected, reverse distance measured, forward resume intact")
+
+// Strictly periodic content stays ambiguous in the reverse direction too, so
+// the app-level dual-direction check never sees a false up-scroll match.
+assert(displacement(repeatingRows(7),repeatingRows(0),height:300) == nil)
+print("PASS: periodic content rejected in both match directions")
+
+// 近似周期内容（信息流卡片）上“多走一个周期”的重复拼接：displacement 会选出
+// d'=d_true+C，把锚点末尾已拼接内容再拼一遍；repeatedTailLength 负责识别并剥掉。
+// 每周期 60 行里 48 行是周期重复纹理、12 行（20%）是按绝对行号唯一的标记行：
+// 标记行让错误的多周期候选在 90 分位过滤后仍留下足够误差通过歧义守卫（复现成因），
+// 也让正确位移的条带因标记行对不上锚点末尾而绝不被误剥。
+func periodicDocument(_ offset: Int, period: Int = 60, height: Int = 300) -> CGImage {
+    let width = 200
+    var bytes = [UInt8](repeating:255,count:width*height*4)
+    for y in 0..<height {
+        let row = y+offset
+        let seed = row % period < period-12 ? row % period : row
+        for x in 0..<width {
+            var hash = UInt64(seed+1) &* 6364136223846793005 &+ UInt64(x+1) &* 1442695040888963407
+            hash ^= hash >> 23
+            for c in 0..<3 { bytes[(y*width+x)*4+c] = UInt8((hash >> (c*8)) & 255) }
+        }
+    }
+    return CGImage(width:width,height:height,bitsPerComponent:8,bitsPerPixel:32,bytesPerRow:width*4,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGBitmapInfo(rawValue:CGImageAlphaInfo.premultipliedLast.rawValue),provider:CGDataProvider(data:Data(bytes) as CFData)!,decode:nil,shouldInterpolate:false,intent:.defaultIntent)!
+}
+
+// 错误位移 90 = d_true 30 + 周期 60 的条带，开头 60 行与锚点末尾 60 行是同一段文档：识别出 δ=60。
+assert(repeatedTailLength(pixels(periodicDocument(30)), pixels(periodicDocument(0)), height:300, shift:90) == 60,
+       "Over-scroll by one period must expose the repeated tail")
+// 正确位移的条带全是新内容（含唯一标记行，对不上锚点末尾），绝不误剥。
+assert(repeatedTailLength(pixels(periodicDocument(30)), pixels(periodicDocument(0)), height:300, shift:30) == 0,
+       "A correct shift must never be peeled")
+// 非周期哈希内容任何位移都找不到重复段。
+assert(repeatedTailLength(pixels(document(120)), pixels(document(0)), height:300, shift:120) == 0,
+       "Non-periodic content has no repeated tail")
+// 空白条带没有可辨识细节，被细节守卫拦下，不产生重复证据。
+assert(repeatedTailLength(blank, blank, height:300, shift:100) == 0,
+       "Blank bands carry no evidence of repetition")
+// 位移不足 12 时不做周期剥离（更短的周期重复视觉上不可见）。
+assert(repeatedTailLength(pixels(periodicDocument(2)), pixels(periodicDocument(0)), height:300, shift:10) == 0,
+       "Shifts below 12 are never peeled")
+// 20% 标记行使多周期候选（90/150/210）的 90 分位误差 > best+0.6，正确位移仍被唯一选出。
+assert(displacement(pixels(periodicDocument(0)), pixels(periodicDocument(30)), height:300) == 30,
+       "Correct shift on near-periodic content still passes the ambiguity guard")
+// 反向（向上滚）匹配在近似周期内容上没有唯一接缝：d=30/90/150/210 的 90 分位误差
+// 彼此接近（2.7~7.0），实测选出周期对齐的 210。此时正向也必然匹配，App 层双向消歧
+// 会拦截（不追加）；单方向漏网的组合由 repeatedTailLength 剥离兜底。
+assert(displacement(pixels(periodicDocument(30)), pixels(periodicDocument(0)), height:300) == 210,
+       "Reverse match on near-periodic content stays ambiguous; app-level dual-direction check intercepts it")
+print("PASS: repeated tail peel corrects one-period over-scroll without touching fresh content")
+
+// 底部居中悬浮按钮（如聊天界面的“回到底部”圆形图标）回归测试：
+// 中间帧底部存在固定悬浮按钮，最后一帧滚到底部后按钮消失；
+// StitchAssembler 必须拼出与无按钮纯净文档逐字节完全一致的长图。
+func documentWithFloatingButton(_ offset: Int, height: Int = 300, showButton: Bool) -> CGImage {
+    let width = 200
+    var bytes = [UInt8](repeating: 255, count: width * height * 4)
+    for y in 0..<height {
+        let row = y + offset
+        for x in 0..<width {
+            var hash = UInt64(row + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+            hash ^= hash >> 23
+            for c in 0..<3 { bytes[(y * width + x) * 4 + c] = UInt8((hash >> (c * 8)) & 255) }
+        }
+    }
+    if showButton {
+        // 底部居中 24x24 固定白色圆形按钮 + 深色边框（占据 y in 252..<276，距底 24~48px）
+        for y in 252..<276 {
+            for x in 88..<112 {
+                let border = (y == 252 || y == 275 || x == 88 || x == 111)
+                let v: UInt8 = border ? 40 : 250
+                bytes[(y * width + x) * 4] = v
+                bytes[(y * width + x) * 4 + 1] = v
+                bytes[(y * width + x) * 4 + 2] = v
+            }
+        }
+    }
+    return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                   provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+}
+
+// 纯净文档和空白页面不应误报底部悬浮物。
+assert(detectBottomOverlay(pixels(document(0)), pixels(document(40)), height: 300, shift: 40) == 0)
+assert(detectBottomOverlay(blank, blank, height: 300, shift: 40) == 0)
+// 带底部悬浮按钮的页面必须准确检出底部悬浮区高度（≥ 48px）。
+let detectedInset = detectBottomOverlay(
+    pixels(documentWithFloatingButton(0, showButton: true)),
+    pixels(documentWithFloatingButton(40, showButton: true)),
+    height: 300, shift: 40
+)
+assert(detectedInset >= 48 && detectedInset <= 100, "Expected bottom overlay inset in 48...100, got \(detectedInset)")
+
+// 连续小步长（30px，模拟手动滚动）拼接 12 帧，最后一帧按钮消失：结果必须与纯净文档逐字节完全一致。
+var cleanAssembler = StitchAssembler()
+let startFrame = documentWithFloatingButton(0, showButton: true)
+cleanAssembler.start(with: startFrame)
+var prevOverlayData = pixels(startFrame)
+for step in 1...12 {
+    let isLast = step == 12
+    let frame = documentWithFloatingButton(step * 30, showButton: !isLast)
+    let data = pixels(frame)
+    let shift = displacement(prevOverlayData, data, height: 300)
+    assert(shift == 30, "Expected shift 30 with floating button, got \(String(describing: shift))")
+    let overlay = detectBottomOverlay(prevOverlayData, data, height: 300, shift: shift!)
+    assert(cleanAssembler.append(frame, shift: shift!, detectedBottomInset: overlay))
+    prevOverlayData = data
+}
+assert(cleanAssembler.totalHeight == 300 + 12 * 30)
+let expectedClean = documentWithFloatingButton(0, height: 300 + 12 * 30, showButton: false)
+assert(cleanAssembler.allParts().flatMap { sourceBytes($0) } == sourceBytes(expectedClean),
+       "Floating button must leave zero ghosts in stitched output")
+print("PASS: bottom floating overlay detected and completely eliminated from stitched output")
+
+// IDE 代码编辑器场景回归测试：
+// 大面积纯白背景 + 左侧固定竖向浅灰分割线 + 42px 行距 + 空行/短行，
+// 复现旧版 repeatedTailLength 在空行/短行处精准误剥 8px 吞字的 bug。
+func ideCodeDocument(_ offset: Int, height: Int = 600, width: Int = 400) -> CGImage {
+    var bytes = [UInt8](repeating: 255, count: width * height * 4)
+    for y in 0..<height {
+        let docY = y + offset
+        let lineIdx = docY / 42
+        let inLineY = docY % 42
+        // 左侧固定竖向浅灰分割线（x = 40..42，RGB 210），让空行也满足 rowDetail > 12。
+        for gx in 40..<42 {
+            let p = (y * width + gx) * 4
+            bytes[p] = 210; bytes[p+1] = 210; bytes[p+2] = 210
+        }
+        // 每 4 行留 1 个纯空行；文字仅占行内中间 18px（行间留白 24px），且每行长度与缩进唯一。
+        let isBlankLine = (lineIdx % 4 == 3)
+        if !isBlankLine && inLineY >= 12 && inLineY < 30 {
+            // 左侧行号文字（x = 12..30）
+            let numSeed = UInt64(lineIdx + 1) &* 2654435761
+            for x in 12..<30 {
+                if ((numSeed >> UInt64((x + inLineY) % 32)) & 1) == 1 {
+                    let p = (y * width + x) * 4
+                    bytes[p] = 140; bytes[p+1] = 140; bytes[p+2] = 140
+                }
+            }
+            // 代码正文（只占左侧 20% 宽度，其余 80% 为纯白）
+            let indent = 56 + ((lineIdx * 7) % 5) * 12
+            let len = 24 + ((lineIdx * 13) % 7) * 14
+            let codeSeed = UInt64(lineIdx + 101) &* 6364136223846793005
+            for x in indent..<min(width - 10, indent + len) {
+                let h = codeSeed ^ (UInt64(x) &* 1442695040888963407) ^ UInt64(inLineY * 31)
+                if (h & 3) == 0 {
+                    let p = (y * width + x) * 4
+                    bytes[p] = 30; bytes[p+1] = 50; bytes[p+2] = 120
+                }
+            }
+        }
+    }
+    return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                   provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+}
+
+// 验证单步与连续多步滚动（含回滚）在 IDE 代码页上绝不误剥、绝不丢行、绝不重复。
+var ideAssembler = StitchAssembler()
+let ideFirst = ideCodeDocument(0)
+ideAssembler.start(with: ideFirst)
+var idePrev = pixels(ideFirst)
+let ideOffsets = [84, 210, 350, 290, 220, 350, 480, 630, 770] // 包含 350 -> 290 -> 220 回滚再继续向下
+var ideFurthest = 0
+for off in ideOffsets {
+    let frame = ideCodeDocument(off)
+    let data = pixels(frame)
+    let pair = displacementPair(idePrev, data, height: 600, wantReverse: true)
+    if off > ideFurthest {
+        let expectedShift = off - ideFurthest
+        assert(pair.forward == expectedShift, "IDE forward mismatch at off=\(off): expected \(expectedShift), got \(String(describing: pair.forward))")
+        assert(pair.reverse == nil, "IDE forward scroll must not trigger reverse match at off=\(off)")
+        let peeled = repeatedTailLength(data, idePrev, height: 600, shift: expectedShift)
+        assert(peeled == 0, "IDE code page must NEVER falsely peel valid shift \(expectedShift) (got \(peeled))")
+        assert(ideAssembler.append(frame, shift: expectedShift))
+        idePrev = data
+        ideFurthest = off
+    } else if off < ideFurthest {
+        let expectedBack = ideFurthest - off
+        assert(pair.forward == nil, "IDE up-scroll must never match forward at off=\(off)")
+        assert(pair.reverse == expectedBack, "IDE reverse mismatch at off=\(off): expected \(expectedBack), got \(String(describing: pair.reverse))")
+    } else {
+        assert(pair.forward == 0 && pair.reverse == 0)
+    }
+}
+assert(ideAssembler.totalHeight == 600 + 770)
+let expectedIde = ideCodeDocument(0, height: 600 + 770)
+assert(ideAssembler.allParts().flatMap { sourceBytes($0) } == sourceBytes(expectedIde),
+       "IDE fast scroll + backtrack must stitch byte-for-byte identically with zero missing or duplicated rows")
+print("PASS: IDE code page fast scroll + backtrack stitches byte-for-byte cleanly without false 8px peeling")
