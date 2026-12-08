@@ -200,7 +200,7 @@ extension App {
         } else if hasCapture {
             action("查看预览…", #selector(showPreview), symbol: "eye", enabled: !stopping)
             action("复制图片", #selector(copyToClipboard), symbol: "doc.on.clipboard", key: "c", mods: [.command], enabled: !stopping)
-            action("保存 PNG…", #selector(save), symbol: "square.and.arrow.down", key: "s", mods: [.command], enabled: !stopping)
+            action("保存 \(exportFormat.shortLabel)…", #selector(save), symbol: "square.and.arrow.down", key: "s", mods: [.command], enabled: !stopping)
             menu.addItem(.separator())
             action("开始新截图", #selector(startNewCapture), symbol: "crop", key: "9", mods: [.command, .shift], enabled: !stopping)
             action("放弃截图", #selector(discard), symbol: "trash", enabled: !stopping)
@@ -220,34 +220,44 @@ extension App {
         }
 
         if automatic {
-            // 与带图标/勾选位的菜单项文字左侧精准对齐，并使用纤细小号滑块。
-            let viewWidth: CGFloat = 264
-            let lead: CGFloat = 24
-            let trail: CGFloat = 16
-            distanceView = NSView(frame: NSRect(x: 0, y: 0, width: viewWidth, height: 46))
+            // 自适应菜单实际宽度（autoresizingMask = .width），左右边距精确对齐上下菜单项文字与右侧快捷键/箭头。
+            let lead: CGFloat = 30
+            let trail: CGFloat = 20
+            distanceView = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 48))
+            distanceView.autoresizingMask = [.width]
 
             let titleField = NSTextField(labelWithString: "滚动步长")
             titleField.font = .systemFont(ofSize: 12)
             titleField.textColor = .secondaryLabelColor
-            titleField.frame = NSRect(x: lead, y: 24, width: 120, height: 16)
+            titleField.translatesAutoresizingMaskIntoConstraints = false
             distanceView.addSubview(titleField)
 
             distanceLabel = NSTextField(labelWithString: "\(Int(scrollFraction * 100))%")
             distanceLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             distanceLabel.textColor = .labelColor
             distanceLabel.alignment = .right
-            distanceLabel.frame = NSRect(x: viewWidth - trail - 52, y: 24, width: 52, height: 16)
+            distanceLabel.translatesAutoresizingMaskIntoConstraints = false
             distanceView.addSubview(distanceLabel)
 
             distanceSlider = NSSlider(value: scrollFraction * 100, minValue: 25, maxValue: 85, target: self, action: #selector(changeDistance))
             distanceSlider.controlSize = .small
-            distanceSlider.frame = NSRect(x: lead, y: 4, width: viewWidth - lead - trail, height: 18)
             distanceSlider.numberOfTickMarks = 13
             distanceSlider.allowsTickMarkValuesOnly = true
             distanceSlider.isContinuous = true
             distanceSlider.isEnabled = editable
             distanceSlider.setAccessibilityLabel("每次滚动距离百分比")
+            distanceSlider.translatesAutoresizingMaskIntoConstraints = false
             distanceView.addSubview(distanceSlider)
+
+            NSLayoutConstraint.activate([
+                titleField.leadingAnchor.constraint(equalTo: distanceView.leadingAnchor, constant: lead),
+                titleField.topAnchor.constraint(equalTo: distanceView.topAnchor, constant: 4),
+                distanceLabel.trailingAnchor.constraint(equalTo: distanceView.trailingAnchor, constant: -trail),
+                distanceLabel.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
+                distanceSlider.leadingAnchor.constraint(equalTo: distanceView.leadingAnchor, constant: lead),
+                distanceSlider.trailingAnchor.constraint(equalTo: distanceView.trailingAnchor, constant: -trail),
+                distanceSlider.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 5),
+            ])
 
             let distance = NSMenuItem(); distance.view = distanceView; menu.addItem(distance)
         }
@@ -261,6 +271,17 @@ extension App {
             entry.state = frameRate == fps ? .on : .off; choices.addItem(entry)
         }
         rate.submenu = choices; menu.addItem(rate)
+
+        let fmtItem = NSMenuItem(title: "保存格式 · \(exportFormat.menuLabel)", action: nil, keyEquivalent: "")
+        fmtItem.image = symbolImage("photo")
+        let fmtMenu = NSMenu(); fmtMenu.autoenablesItems = false
+        for (tag, spec) in [(0, (ExportFormat.jpeg, "JPEG（高清小体积 · 推荐分享）")), (1, (ExportFormat.png, "PNG（无损原图）"))] {
+            let entry = NSMenuItem(title: spec.1, action: #selector(changeExportFormat(_:)), keyEquivalent: "")
+            entry.target = self; entry.tag = tag; entry.isEnabled = !stopping
+            entry.state = exportFormat == spec.0 ? .on : .off
+            fmtMenu.addItem(entry)
+        }
+        fmtItem.submenu = fmtMenu; menu.addItem(fmtItem)
 
         // 权限直达：只打开系统设置对应面板，绝不主动请求授权。
         if automatic && !AXIsProcessTrusted() {
@@ -281,6 +302,13 @@ extension App {
         quit.image = symbolImage("power")
         menu.addItem(quit)
         item.menu = menu
+    }
+
+    @objc func changeExportFormat(_ sender: NSMenuItem) {
+        exportFormat = sender.tag == 1 ? .png : .jpeg
+        UserDefaults.standard.set(exportFormat.rawValue, forKey: "exportFormat")
+        updatePreviewSaveButtonTitle()
+        buildStatusMenu()
     }
 
     func menuBarIcon(capturing active: Bool = false) -> NSImage {

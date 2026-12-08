@@ -774,14 +774,17 @@ struct StitchAssembler {
     }
 }
 
-/// 将从上到下排列的图像条带拼接为单张 RGBA8 CGImage。
+/// 将从上到下排列的图像条带拼接为单张 24-bit 不透明 RGB CGImage（去掉无用 Alpha 通道，PNG 体积直降 ~20%）。
 func stitchParts(_ parts: [CGImage]) -> CGImage? {
     guard let first = parts.first else { return nil }
     let totalH = parts.reduce(0) { $0 + $1.height }
     guard totalH > 0, first.width > 0,
-          let ctx = CGContext(data: nil, width: first.width, height: totalH, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+          let ctx = CGContext(data: nil, width: first.width, height: totalH, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
         return nil
     }
+    ctx.interpolationQuality = .none
+    ctx.setShouldAntialias(false)
+    ctx.setBlendMode(.copy)
     var y = totalH
     for part in parts {
         y -= part.height

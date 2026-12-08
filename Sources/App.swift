@@ -2,6 +2,16 @@ import Cocoa
 import ScreenCaptureKit
 import Carbon
 
+/// 导出图片格式：默认 JPEG（90% 高清小体积，全平台兼容），可随时切回无损 PNG。
+enum ExportFormat: String, Sendable {
+    case jpeg
+    case png
+
+    var fileExtension: String { self == .jpeg ? "jpg" : "png" }
+    var shortLabel: String { self == .jpeg ? "JPEG" : "PNG" }
+    var menuLabel: String { self == .jpeg ? "JPEG（高清）" : "PNG（无损）" }
+}
+
 /// 超过单段上限时封存到临时目录的分段 PNG 元数据。
 struct SealedSegment: Sendable {
     let fileURL: URL
@@ -22,6 +32,7 @@ struct SealedSegment: Sendable {
     var captureWindowSize = CGSize.zero
     var captureSelectionScreenRect = NSRect.zero
     var frameRate = 60
+    var exportFormat: ExportFormat = .jpeg
     var distanceView: NSView!
     var hud: HUDWindow?
     var hudStatus: NSTextField!, hudProgress: NSTextField!, hudThumb: NSImageView!, hudPlaceholder: NSTextField!
@@ -88,6 +99,12 @@ struct SealedSegment: Sendable {
         automatic = !UserDefaults.standard.bool(forKey:"manualScrolling")
         let savedFPS = UserDefaults.standard.integer(forKey:"captureFrameRate")
         frameRate = [30,60,90,120].contains(savedFPS) ? savedFPS : 60
+        if let rawFmt = UserDefaults.standard.string(forKey: "exportFormat"),
+           let fmt = ExportFormat(rawValue: rawFmt) {
+            exportFormat = fmt
+        } else {
+            exportFormat = .jpeg
+        }
         let savedDistance = UserDefaults.standard.object(forKey:"scrollDistancePercent") as? Double ?? 50
         let percent = min(85,max(25,savedDistance)); scrollFraction = percent / 100
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))

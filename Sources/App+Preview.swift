@@ -50,11 +50,70 @@ private final class PreviewPanel: NSPanel {
     }
 }
 
-// 大图 PNG 编码在后台线程执行，避免阻塞主线程（供分段封存与导出共用）。
+// 大图编码在后台线程执行，避免阻塞主线程（供分段封存与导出共用）。
 func encodePNG(_ image: CGImage, to url: URL) -> Bool {
-    guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
-    CGImageDestinationAddImage(destination, image, nil)
+    encodeImage(image, format: .png, to: url)
+}
+
+func encodeImage(_ image: CGImage, format: ExportFormat, to url: URL) -> Bool {
+    let typeID: CFString = (format == .jpeg ? UTType.jpeg.identifier : UTType.png.identifier) as CFString
+    guard let destination = CGImageDestinationCreateWithURL(url as CFURL, typeID, 1, nil) else { return false }
+    if format == .jpeg {
+        let options = [kCGImageDestinationLossyCompressionQuality: 0.90] as CFDictionary
+        CGImageDestinationAddImage(destination, image, options)
+    } else {
+        CGImageDestinationAddImage(destination, image, nil)
+    }
     return CGImageDestinationFinalize(destination)
+}
+
+/// 保存弹窗底部的格式切换附件视图，切换时即时联动扩展名与提示文案。
+@MainActor
+private final class SaveFormatAccessory: NSObject {
+    let view: NSView
+    private(set) var format: ExportFormat
+    private weak var panel: NSSavePanel?
+    private let onFormatChanged: (ExportFormat, NSSavePanel) -> Void
+
+    init(initial: ExportFormat, panel: NSSavePanel, onFormatChanged: @escaping (ExportFormat, NSSavePanel) -> Void) {
+        self.format = initial
+        self.panel = panel
+        self.onFormatChanged = onFormatChanged
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 38))
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: "保存格式：")
+        label.font = .systemFont(ofSize: 12)
+        label.textColor = .secondaryLabelColor
+
+        let seg = NSSegmentedControl(labels: ["JPEG（高清小体积）", "PNG（无损）"], trackingMode: .selectOne, target: nil, action: nil)
+        seg.selectedSegment = initial == .jpeg ? 0 : 1
+        seg.controlSize = .regular
+
+        stack.addArrangedSubview(label)
+        stack.addArrangedSubview(seg)
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        ])
+        self.view = container
+        super.init()
+        seg.target = self
+        seg.action = #selector(changed(_:))
+    }
+
+    @objc private func changed(_ sender: NSSegmentedControl) {
+        let next: ExportFormat = sender.selectedSegment == 1 ? .png : .jpeg
+        guard next != format, let panel else { return }
+        format = next
+        onFormatChanged(next, panel)
+    }
 }
 
 private func encodePNGData(_ image: CGImage) -> Data? {
@@ -70,16 +129,15 @@ extension App: NSWindowDelegate {
     func stitchImage() -> CGImage? {
         if let cached = cachedStitchedImage { return cached }
         let allParts = stitcher.allParts()
-        guard let first = allParts.first, totalHeight > 0,
-              let ctx = CGContext(data: nil, width: first.width, height: totalHeight, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        ctx.interpolationQuality = .none
-        ctx.setShouldAntialias(false)
-        ctx.setBlendMode(.copy)
-        var y = totalHeight
-        for part in allParts { y -= part.height; ctx.draw(part, in: CGRect(x: 0, y: y, width: part.width, height: part.height)) }
-        let result = ctx.makeImage()
+        guard !allParts.isEmpty, totalHeight > 0, let result = stitchParts(allParts) else { return nil }
         cachedStitchedImage = result
         return result
+    }
+
+    func updatePreviewSaveButtonTitle() {
+        let fmt = exportFormat.shortLabel
+        let count = segmentCount
+        previewSaveButton?.title = count > 1 ? "保存 \(count) 段 \(fmt)…" : "保存 \(fmt)…"
     }
 
     private func previewCanvasColor() -> NSColor {
@@ -314,11 +372,11 @@ extension App: NSWindowDelegate {
             previewNextButton?.isEnabled = index + 1 < count
             previewSizeLabel?.stringValue = "第 \(index + 1)/\(count) 段 · \(image.width) × \(image.height)"
             previewCopyButton?.title = "复制本段"
-            previewSaveButton?.title = "保存 \(count) 段 PNG…"
+            previewSaveButton?.title = "保存 \(count) 段 \(exportFormat.shortLabel)…"
         } else {
             previewSizeLabel?.stringValue = "\(image.width) × \(image.height) px"
             previewCopyButton?.title = "复制"
-            previewSaveButton?.title = "保存 PNG…"
+            previewSaveButton?.title = "保存 \(exportFormat.shortLabel)…"
         }
         let reasonText = stopReason.isEmpty ? "截取完成" : stopReason
         previewReasonLabel?.stringValue = reasonText
@@ -469,23 +527,50 @@ extension App: NSWindowDelegate {
         guard hasCapture else { setStatus("没有可保存的截图。"); return }
         let count = segmentCount
         let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let panel = NSSavePanel(); panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "LongScreencap \(formatter.string(from: Date())).png"
+        let panel = NSSavePanel()
+        let initialFormat = exportFormat
+        panel.allowedContentTypes = [initialFormat == .jpeg ? .jpeg : .png]
+        panel.nameFieldStringValue = "LongScreencap \(formatter.string(from: Date())).\(initialFormat.fileExtension)"
+
+        func applyFormatUI(_ fmt: ExportFormat, to targetPanel: NSSavePanel, width: Int, height: Int, segCount: Int) {
+            targetPanel.allowedContentTypes = [fmt == .jpeg ? .jpeg : .png]
+            let currentName = targetPanel.nameFieldStringValue
+            let stem = (currentName as NSString).deletingPathExtension
+            let safeStem = stem.isEmpty ? "LongScreencap" : stem
+            targetPanel.nameFieldStringValue = "\(safeStem).\(fmt.fileExtension)"
+            if segCount <= 1 {
+                let desc = fmt == .jpeg ? "JPEG 90% 高清" : "PNG 无损"
+                targetPanel.message = "\(width) × \(height) px · \(desc)"
+            } else {
+                let lastTag = String(format: "%02d", segCount)
+                let ext = fmt.fileExtension
+                targetPanel.message = "共 \(segCount) 段（总高 \(height) px），将自动保存为 _01.\(ext) … _\(lastTag).\(ext)"
+            }
+        }
 
         if count <= 1 {
             guard let image = stitchImage() else { setStatus("图片过大，无法分配内存。"); return }
-            panel.message = "\(image.width) × \(image.height) px · PNG"
+            let width = image.width, height = image.height
+            applyFormatUI(initialFormat, to: panel, width: width, height: height, segCount: 1)
+            let accessory = SaveFormatAccessory(initial: initialFormat, panel: panel) { [weak self] fmt, targetPanel in
+                self?.exportFormat = fmt
+                UserDefaults.standard.set(fmt.rawValue, forKey: "exportFormat")
+                self?.updatePreviewSaveButtonTitle()
+                self?.buildStatusMenu()
+                applyFormatUI(fmt, to: targetPanel, width: width, height: height, segCount: 1)
+            }
+            panel.accessoryView = accessory.view
             NSApp.activate(ignoringOtherApps: true)
             guard panel.runModal() == .OK, let url = panel.url else { setStatus("截图已保留，可从菜单再次保存。"); return }
+            let chosenFormat = accessory.format
             previewSaveButton?.isEnabled = false
-            setStatus("正在保存 PNG…")
-            let width = image.width, height = image.height
-            Task.detached {
-                let ok = encodePNG(image, to: url)
+            setStatus("正在保存 \(chosenFormat.shortLabel)…")
+            Task.detached(priority: .userInitiated) {
+                let ok = encodeImage(image, format: chosenFormat, to: url)
                 await MainActor.run {
                     if ok {
-                        Log.write("saved \(width)x\(height) to \(url.lastPathComponent)")
-                        self.setStatus("已保存 \(width) × \(height) PNG")
+                        Log.write("saved \(width)x\(height) \(chosenFormat.shortLabel) to \(url.lastPathComponent)")
+                        self.setStatus("已保存 \(width) × \(height) \(chosenFormat.shortLabel)")
                         self.showToast("已保存 \(url.lastPathComponent)", symbol: "checkmark.circle.fill")
                         self.clearResult()
                         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -500,37 +585,57 @@ extension App: NSWindowDelegate {
             return
         }
 
-        // 多段批量保存：选定基础文件名后自动输出 _01.png … _NN.png。
+        // 多段批量保存：选定基础文件名后自动输出 _01.jpg/.png … _NN.jpg/.png。
         let sealedSnapshot = sealedSegments
         let tailImage = stitcher.isEmpty ? nil : stitchImage()
         let totalH = overallTotalHeight
-        let lastTag = String(format: "%02d", count)
-        panel.message = "共 \(count) 段（总高 \(totalH) px），将自动保存为 _01.png … _\(lastTag).png"
+        let segW = sealedSnapshot.first?.width ?? tailImage?.width ?? 0
+        applyFormatUI(initialFormat, to: panel, width: segW, height: totalH, segCount: count)
+        let accessory = SaveFormatAccessory(initial: initialFormat, panel: panel) { [weak self] fmt, targetPanel in
+            self?.exportFormat = fmt
+            UserDefaults.standard.set(fmt.rawValue, forKey: "exportFormat")
+            self?.updatePreviewSaveButtonTitle()
+            self?.buildStatusMenu()
+            applyFormatUI(fmt, to: targetPanel, width: segW, height: totalH, segCount: count)
+        }
+        panel.accessoryView = accessory.view
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let baseURL = panel.url else { setStatus("截图已保留，可从菜单再次保存。"); return }
+        let chosenFormat = accessory.format
+        let ext = chosenFormat.fileExtension
         let dir = baseURL.deletingLastPathComponent()
         let stem = baseURL.deletingPathExtension().lastPathComponent
         previewSaveButton?.isEnabled = false
-        setStatus("正在保存 \(count) 张分段 PNG…")
+        setStatus("正在保存 \(count) 张分段 \(chosenFormat.shortLabel)…")
 
         Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             var savedURLs: [URL] = []
             var allOK = true
             for (i, seg) in sealedSnapshot.enumerated() {
-                let dest = dir.appendingPathComponent(String(format: "%@_%02d.png", stem, i + 1))
-                do {
-                    if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-                    try fm.copyItem(at: seg.fileURL, to: dest)
+                let dest = dir.appendingPathComponent(String(format: "%@_%02d.%@", stem, i + 1, ext))
+                if chosenFormat == .png {
+                    do {
+                        if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                        try fm.copyItem(at: seg.fileURL, to: dest)
+                        savedURLs.append(dest)
+                    } catch {
+                        allOK = false
+                        break
+                    }
+                } else {
+                    guard let src = CGImageSourceCreateWithURL(seg.fileURL as CFURL, nil),
+                          let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                          encodeImage(img, format: .jpeg, to: dest) else {
+                        allOK = false
+                        break
+                    }
                     savedURLs.append(dest)
-                } catch {
-                    allOK = false
-                    break
                 }
             }
             if allOK, let tail = tailImage {
-                let dest = dir.appendingPathComponent(String(format: "%@_%02d.png", stem, sealedSnapshot.count + 1))
-                if encodePNG(tail, to: dest) {
+                let dest = dir.appendingPathComponent(String(format: "%@_%02d.%@", stem, sealedSnapshot.count + 1, ext))
+                if encodeImage(tail, format: chosenFormat, to: dest) {
                     savedURLs.append(dest)
                 } else {
                     allOK = false
@@ -540,9 +645,9 @@ extension App: NSWindowDelegate {
             let finalURLs = savedURLs
             await MainActor.run {
                 if finalOK && !finalURLs.isEmpty {
-                    Log.write("saved \(finalURLs.count) segmented PNGs (totalHeight=\(totalH)) to \(dir.path)")
-                    self.setStatus("已保存 \(finalURLs.count) 张分段 PNG（总高 \(totalH) px）")
-                    self.showToast("已保存 \(finalURLs.count) 张分段 PNG", symbol: "checkmark.circle.fill")
+                    Log.write("saved \(finalURLs.count) segmented \(chosenFormat.shortLabel)s (totalHeight=\(totalH)) to \(dir.path)")
+                    self.setStatus("已保存 \(finalURLs.count) 张分段 \(chosenFormat.shortLabel)（总高 \(totalH) px）")
+                    self.showToast("已保存 \(finalURLs.count) 张分段 \(chosenFormat.shortLabel)", symbol: "checkmark.circle.fill")
                     self.clearResult()
                     NSWorkspace.shared.activateFileViewerSelecting(finalURLs)
                 } else {
