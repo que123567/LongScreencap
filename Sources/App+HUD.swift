@@ -17,17 +17,55 @@ extension App {
         return (f.height * 2 / 3).rounded(.down)
     }
 
-    /// 缩略图盒之外固定占用的垂直空间：上下边距 28、三处间距 30、两行文字和按钮。
+    /// 缩略图盒之外固定占用的垂直空间：上下边距、间距、顶部状态行、副标题和按钮行。
     func hudChromeHeight() -> CGFloat {
-        guard hudStatus != nil, hudProgress != nil, hudButtons != nil else { return 160 }
-        return 28 + hudStatus.fittingSize.height + hudProgress.fittingSize.height + hudButtons.fittingSize.height + 30
+        guard hudStatus != nil, hudProgress != nil, hudButtons != nil else { return 168 }
+        return 28 + max(22, hudProgress.fittingSize.height) + max(30, hudStatus.fittingSize.height) + hudButtons.fittingSize.height + 28
+    }
+
+    /// 优先把 HUD 放在选区外侧空白处（右 → 左 → 屏幕右上角兜底），尽量不挡住用户视线。
+    private func hudOrigin(width: CGFloat, height: CGFloat) -> NSPoint {
+        let screen = NSScreen.screens.first { $0.frame == captureScreenFrame } ?? NSScreen.main
+        let vf = screen?.visibleFrame ?? (captureScreenFrame.size == .zero ? NSRect(x: 0, y: 0, width: 1440, height: 900) : captureScreenFrame)
+        let pad: CGFloat = 16
+        let sel = captureSelectionScreenRect
+        var x = vf.maxX - width - 20
+        var y = vf.maxY - height - 20
+        if !sel.isEmpty {
+            let rightCandidate = sel.maxX + pad
+            let leftCandidate = sel.minX - pad - width
+            if rightCandidate + width <= vf.maxX - 8 {
+                x = rightCandidate
+                y = min(max(vf.minY + 12, sel.maxY - height), vf.maxY - height - 12)
+            } else if leftCandidate >= vf.minX + 8 {
+                x = leftCandidate
+                y = min(max(vf.minY + 12, sel.maxY - height), vf.maxY - height - 12)
+            }
+        }
+        return NSPoint(x: x, y: y)
+    }
+
+    func updateHUDModeAppearance(paused: Bool = false) {
+        let dotColor: NSColor
+        if paused {
+            dotColor = .systemOrange
+        } else if sessionAutomatic {
+            dotColor = .systemGreen
+        } else {
+            dotColor = .systemBlue
+        }
+        hudDot?.layer?.backgroundColor = dotColor.cgColor
+        hudModeBadge?.stringValue = paused ? "已暂停" : (sessionAutomatic ? "自动" : "手动")
+        hudModeBadge?.textColor = dotColor
+        hudModeBadge?.layer?.backgroundColor = dotColor.withAlphaComponent(0.14).cgColor
+        hudManualButton?.isHidden = !sessionAutomatic
     }
 
     func showHUD() {
         guard hud == nil else { return }
-        let width = 300.0
-        let height = min(340.0, hudMaxHeight)
-        let panel = HUDWindow(contentRect: NSRect(x:0,y:0,width:width,height:height), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let width: CGFloat = 310
+        let height = min(350.0, hudMaxHeight)
+        let panel = HUDWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isFloatingPanel = true
@@ -35,15 +73,24 @@ extension App {
         panel.hidesOnDeactivate = false
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        let effect = NSVisualEffectView(frame: NSRect(x:0,y:0,width:width,height:height))
+        panel.hasShadow = true
+
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        effect.autoresizingMask = [.width, .height]
         effect.material = .hudWindow
-        effect.blendingMode = .withinWindow
+        effect.blendingMode = .behindWindow
         effect.state = .active
         effect.wantsLayer = true
         effect.layer?.cornerRadius = 14
         effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = 0.5
+        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         panel.contentView = effect
-        let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
         effect.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -52,20 +99,62 @@ extension App {
             stack.topAnchor.constraint(equalTo: effect.topAnchor, constant: 14),
             stack.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -14),
         ])
-        hudStatus = NSTextField(wrappingLabelWithString:"准备开始…")
-        hudStatus.font = .systemFont(ofSize: 12)
-        hudStatus.maximumNumberOfLines = 3
-        hudStatus.lineBreakMode = .byWordWrapping
+
+        // 顶部状态行：彩色录制圆点 + 等宽像素高度 + 模式徽章。
+        let topRow = NSStackView()
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 8
+        topRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 4
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 8),
+            dot.heightAnchor.constraint(equalToConstant: 8),
+        ])
+        hudDot = dot
+        topRow.addArrangedSubview(dot)
+
+        hudProgress = NSTextField(labelWithString: "已截取 0 px")
+        hudProgress.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+        hudProgress.textColor = .labelColor
+        topRow.addArrangedSubview(hudProgress)
+
+        let topSpacer = NSView()
+        topSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        topRow.addArrangedSubview(topSpacer)
+
+        let badge = NSTextField(labelWithString: sessionAutomatic ? "自动" : "手动")
+        badge.font = .systemFont(ofSize: 11, weight: .semibold)
+        badge.alignment = .center
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = 6
+        badge.layer?.masksToBounds = true
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        badge.widthAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
+        hudModeBadge = badge
+        topRow.addArrangedSubview(badge)
+
+        stack.addArrangedSubview(topRow)
+        topRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        hudStatus = NSTextField(wrappingLabelWithString: "准备开始…")
+        hudStatus.font = .systemFont(ofSize: 11.5)
+        hudStatus.textColor = .secondaryLabelColor
+        hudStatus.maximumNumberOfLines = 2
+        hudStatus.lineBreakMode = .byTruncatingTail
         hudStatus.preferredMaxLayoutWidth = width - 28
         stack.addArrangedSubview(hudStatus)
-        hudProgress = NSTextField(labelWithString:"已截取 0 px")
-        hudProgress.font = .systemFont(ofSize: 15, weight: .semibold)
-        stack.addArrangedSubview(hudProgress)
-        // 缩略图盒高度由 refreshThumbnail 按窗口余量显式设置；约束取低优先级，
-        // 空间不足时它先被压缩，按钮永远不会被顶出窗口。
+
+        // 缩略图盒：自适应明暗语义底色 + 细边框，避免浅色模式下发灰发脏。
         let thumbBox = NSView(); thumbBox.translatesAutoresizingMaskIntoConstraints = false
         thumbBox.wantsLayer = true
-        thumbBox.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor
+        thumbBox.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+        thumbBox.layer?.borderWidth = 0.5
+        thumbBox.layer?.borderColor = NSColor.separatorColor.cgColor
         thumbBox.layer?.cornerRadius = 8
         thumbBox.widthAnchor.constraint(equalToConstant: width - 28).isActive = true
         thumbBox.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .vertical)
@@ -73,19 +162,20 @@ extension App {
         thumbHeight.priority = .defaultLow
         thumbHeight.isActive = true
         hudThumbHeight = thumbHeight
-        hudPlaceholder = NSTextField(labelWithString:"预览将在此显示")
+
+        hudPlaceholder = NSTextField(labelWithString: "实时拼接预览")
         hudPlaceholder.font = .systemFont(ofSize: 11)
-        hudPlaceholder.textColor = .secondaryLabelColor
+        hudPlaceholder.textColor = .tertiaryLabelColor
         hudPlaceholder.translatesAutoresizingMaskIntoConstraints = false
         thumbBox.addSubview(hudPlaceholder)
         NSLayoutConstraint.activate([
             hudPlaceholder.centerXAnchor.constraint(equalTo: thumbBox.centerXAnchor),
             hudPlaceholder.centerYAnchor.constraint(equalTo: thumbBox.centerYAnchor),
         ])
+
         hudThumb = NSImageView()
         hudThumb.imageScaling = .scaleProportionallyUpOrDown
         hudThumb.translatesAutoresizingMaskIntoConstraints = false
-        // 图片 intrinsic 尺寸不得向上撑开布局；只按盒内空间缩放绘制。
         hudThumb.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .vertical)
         thumbBox.addSubview(hudThumb)
         NSLayoutConstraint.activate([
@@ -95,22 +185,38 @@ extension App {
             hudThumb.bottomAnchor.constraint(equalTo: thumbBox.bottomAnchor, constant: -4),
         ])
         stack.addArrangedSubview(thumbBox)
-        // 空间不足时先藏缩略图；按钮在任何情况下都保持布局内可见。
         stack.setVisibilityPriority(.detachOnlyIfNecessary, for: thumbBox)
-        let buttons = NSStackView(); buttons.orientation = .horizontal; buttons.spacing = 8
-        buttons.distribution = .fillEqually
+
+        // 底部操作按钮：主操作高亮，自动滚动时支持一键转手动接管。
+        let buttons = NSStackView(); buttons.orientation = .horizontal; buttons.spacing = 6
+        buttons.distribution = .fill
         buttons.setContentHuggingPriority(.defaultHigh, for: .vertical)
         buttons.setContentCompressionResistancePriority(.required, for: .vertical)
-        buttons.addArrangedSubview(NSButton(title:"停止并预览", target:self, action:#selector(finish)))
-        buttons.addArrangedSubview(NSButton(title:"放弃", target:self, action:#selector(discard)))
+
+        let stopBtn = NSButton(title: "停止并预览", target: self, action: #selector(finish))
+        stopBtn.bezelStyle = .rounded
+        stopBtn.bezelColor = .controlAccentColor
+        stopBtn.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let manualBtn = NSButton(title: "转手动", target: self, action: #selector(switchToManualDuringCapture))
+        manualBtn.bezelStyle = .rounded
+        manualBtn.toolTip = "中途切换为手动滚动，不改变下次默认设置"
+        hudManualButton = manualBtn
+
+        let discardBtn = NSButton(title: "放弃", target: self, action: #selector(discard))
+        discardBtn.bezelStyle = .rounded
+
+        buttons.addArrangedSubview(stopBtn)
+        buttons.addArrangedSubview(manualBtn)
+        buttons.addArrangedSubview(discardBtn)
         stack.addArrangedSubview(buttons)
         stack.setVisibilityPriority(.mustHold, for: buttons)
         hudButtons = buttons
         buttons.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        // 缩略图出现前先让盒子占满首屏余量，refreshThumbnail 会按内容再调整。
+
+        updateHUDModeAppearance(paused: false)
         thumbHeight.constant = max(60, height - hudChromeHeight())
-        let f = captureScreenFrame.size == .zero ? (NSScreen.main?.frame ?? NSRect.zero) : captureScreenFrame
-        panel.setFrameOrigin(NSPoint(x: f.maxX - width - 20, y: f.maxY - height - 20))
+        panel.setFrameOrigin(hudOrigin(width: width, height: height))
         panel.orderFrontRegardless()
         hud = panel
     }
@@ -119,6 +225,7 @@ extension App {
         hud?.orderOut(nil); hud = nil
         hudStatus = nil; hudProgress = nil; hudThumb = nil; hudPlaceholder = nil
         hudButtons = nil; hudThumbHeight = nil
+        hudDot = nil; hudModeBadge = nil; hudManualButton = nil
     }
 
     /// 相邻片段共用整数像素边界，避免缩放取整产生横线或缝隙。
@@ -129,9 +236,8 @@ extension App {
         let capturedHeight = totalHeight
         guard let first = allParts.first, capturedHeight > 0 else { return }
         let maxHeight = hudMaxHeight, chrome = hudChromeHeight()
-        // 缩略图点数高度不超过窗口余量，窗口总高因此永远 ≤ 屏幕高度的三分之二。
         let maxThumb = max(60.0, maxHeight - chrome - 8)
-        let scale = min(1.0, 240.0 / Double(first.width), Double(maxThumb) / Double(capturedHeight))
+        let scale = min(1.0, 250.0 / Double(first.width), Double(maxThumb) / Double(capturedHeight))
         let w = max(1, Int(Double(first.width) * scale)), h = max(1, Int(Double(capturedHeight) * scale))
         hudThumbRendering = true
         Task { @MainActor [weak self] in
@@ -153,7 +259,6 @@ extension App {
             guard let self, let panel = self.hud, let thumb else { return }
             self.hudThumb.image = NSImage(cgImage: thumb, size: NSSize(width: thumb.width, height: thumb.height))
             self.hudPlaceholder.isHidden = true
-            // 窗口顶边固定、向下增高以容纳缩略图，到达上限后缩略图等比缩小。
             let boxHeight = CGFloat(thumb.height) + 8
             self.hudThumbHeight?.constant = boxHeight
             let contentHeight = min(maxHeight, chrome + boxHeight)

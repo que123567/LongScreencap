@@ -9,13 +9,17 @@ import Carbon
     // 选区是窗口内逻辑点坐标，由采集层换算为实际像素。
     var captureCrop = CGRect.zero
     var captureWindowSize = CGSize.zero
+    var captureSelectionScreenRect = NSRect.zero
     var frameRate = 60
     var distanceView: NSView!
     var hud: HUDWindow?
     var hudStatus: NSTextField!, hudProgress: NSTextField!, hudThumb: NSImageView!, hudPlaceholder: NSTextField!
+    var hudDot: NSView?, hudModeBadge: NSTextField?, hudManualButton: NSButton?
     // 按钮栈和缩略图盒高度约束：窗口随缩略图增高时用来保证按钮始终可见。
     var hudButtons: NSStackView!, hudThumbHeight: NSLayoutConstraint?
-    var previewWindow: NSPanel?, previewImage: NSImageView?, previewScroll: NSScrollView?, previewSizeLabel: NSTextField!
+    var toastWindow: NSPanel?
+    var toastTask: Task<Void, Never>?
+    var previewWindow: NSPanel?, previewImage: NSImageView?, previewScroll: NSScrollView?, previewSizeLabel: NSTextField!, previewReasonLabel: NSTextField?
     var statusHeader: NSMenuItem?
     var captureScreenFrame = NSRect.zero
     var discardPending = false
@@ -23,7 +27,10 @@ import Carbon
     var distanceSlider: NSSlider!
     var distanceLabel: NSTextField!
     var scrollFraction = 0.50
+    // 用户持久化的默认模式；单次截图降级手动只改 sessionAutomatic，不污染后续截图。
     var automatic = true
+    var sessionAutomatic = true
+    weak var activeSession: CaptureSession?
     var overlays: [NSWindow] = []
     var task: Task<Void, Never>?, filter: SCContentFilter?, config: SCStreamConfiguration?
     // 延迟提交尾帧的拼接组装器 + 缓存的完整合成图；previous 仅在成功拼接后推进。
@@ -85,7 +92,10 @@ import Carbon
             return noErr
         }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), nil)
         let shortcutResult = RegisterEventHotKey(UInt32(kVK_ANSI_9), UInt32(cmdKey | shiftKey), EventHotKeyID(signature:0x4C534352,id:3), GetApplicationEventTarget(), 0, &startHotKey)
-        if shortcutResult != noErr { setStatus("⌘⇧9 注册失败，可能已被其他应用占用；仍可从菜单开始。") }
+        if shortcutResult != noErr {
+            setStatus("⌘⇧9 注册失败，可能已被其他应用占用；仍可从菜单开始。")
+            showToast("快捷键 ⌘⇧9 被占用，可从菜单栏启动", symbol: "exclamationmark.triangle")
+        }
         buildStatusMenu()
         show()
     }
