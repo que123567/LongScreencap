@@ -736,6 +736,144 @@ struct StitchAssembler {
         }
         return committedParts + [endStrip]
     }
+
+    /// 封存当前已提交片段为独立分段（不动尾帧与底部避让状态），用于在超长截图时无感切段落盘。
+    /// 在已提交区域末尾 `maxSearchFromBottom` 行内寻找最干净的留白/均匀行下刀，避免把文字拦腰切开；
+    /// 切缝以下的少量行顺延到下一段开头，保证像素总数严格守恒、零丢行零重复。
+    mutating func sealSegment(maxSearchFromBottom: Int = 300) -> [CGImage]? {
+        let committedHeight = committedParts.reduce(0) { $0 + $1.height }
+        guard committedHeight >= 64 else { return nil }
+        let splitY = findBlankSplitRow(in: committedParts, committedHeight: committedHeight, maxSearchFromBottom: maxSearchFromBottom)
+        guard splitY >= 32, splitY <= committedHeight else { return nil }
+
+        var sealed: [CGImage] = []
+        var carry: [CGImage] = []
+        var cursor = 0
+        for part in committedParts {
+            let next = cursor + part.height
+            if next <= splitY {
+                sealed.append(part)
+            } else if cursor >= splitY {
+                carry.append(part)
+            } else {
+                let topH = splitY - cursor
+                let botH = next - splitY
+                if topH > 0, let top = part.cropping(to: CGRect(x: 0, y: 0, width: part.width, height: topH)) {
+                    sealed.append(top)
+                }
+                if botH > 0, let bot = part.cropping(to: CGRect(x: 0, y: topH, width: part.width, height: botH)) {
+                    carry.append(bot)
+                }
+            }
+            cursor = next
+        }
+        guard !sealed.isEmpty else { return nil }
+        committedParts = carry
+        totalHeight -= splitY
+        return sealed
+    }
+}
+
+/// 将从上到下排列的图像条带拼接为单张 RGBA8 CGImage。
+func stitchParts(_ parts: [CGImage]) -> CGImage? {
+    guard let first = parts.first else { return nil }
+    let totalH = parts.reduce(0) { $0 + $1.height }
+    guard totalH > 0, first.width > 0,
+          let ctx = CGContext(data: nil, width: first.width, height: totalH, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+        return nil
+    }
+    var y = totalH
+    for part in parts {
+        y -= part.height
+        ctx.draw(part, in: CGRect(x: 0, y: y, width: first.width, height: part.height))
+    }
+    return ctx.makeImage()
+}
+
+/// 在 `parts` 末尾 `maxSearchFromBottom` 行内寻找最干净的水平留白行（行内方差最小且与上下相邻行一致），
+/// 返回从 `parts` 顶部起算的切割行号 `splitY`。
+func findBlankSplitRow(in parts: [CGImage], committedHeight: Int, maxSearchFromBottom: Int = 300) -> Int {
+    guard committedHeight > 64 else { return committedHeight }
+    let windowH = min(maxSearchFromBottom, committedHeight - 32)
+    guard windowH >= 4 else { return committedHeight }
+    let winStart = committedHeight - windowH
+
+    var buf = [UInt8](repeating: 0, count: sampleWidth * windowH * 4)
+    let ok = buf.withUnsafeMutableBytes { raw -> Bool in
+        guard let base = raw.baseAddress,
+              let ctx = CGContext(data: base, width: sampleWidth, height: windowH, bitsPerComponent: 8, bytesPerRow: sampleWidth * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return false
+        }
+        ctx.interpolationQuality = .none
+        var cursor = 0
+        for part in parts {
+            let next = cursor + part.height
+            let ov0 = max(cursor, winStart)
+            let ov1 = min(next, committedHeight)
+            if ov1 > ov0 {
+                let cropH = ov1 - ov0
+                if let sub = (ov0 == cursor && ov1 == next)
+                    ? part
+                    : part.cropping(to: CGRect(x: 0, y: ov0 - cursor, width: part.width, height: cropH)) {
+                    // CGContext 原点在左下角：文档底边 committedHeight 对应 y=0。
+                    ctx.draw(sub, in: CGRect(x: 0, y: committedHeight - ov1, width: sampleWidth, height: cropH))
+                }
+            }
+            cursor = next
+        }
+        return true
+    }
+    guard ok else { return committedHeight }
+
+    let x0 = 6
+    let x1 = sampleWidth - 6
+    let cols = max(1, x1 - x0)
+    let rowStride = sampleWidth * 4
+
+    func rowSpread(_ r: Int) -> Double {
+        let base = r * rowStride
+        var sumR = 0, sumG = 0, sumB = 0
+        for x in x0..<x1 {
+            let p = base + x * 4
+            sumR += Int(buf[p]); sumG += Int(buf[p + 1]); sumB += Int(buf[p + 2])
+        }
+        let mR = sumR / cols, mG = sumG / cols, mB = sumB / cols
+        var dev = 0
+        for x in x0..<x1 {
+            let p = base + x * 4
+            dev += abs(Int(buf[p]) - mR) + abs(Int(buf[p + 1]) - mG) + abs(Int(buf[p + 2]) - mB)
+        }
+        return Double(dev) / Double(cols * 3)
+    }
+
+    func rowPairDiff(_ r1: Int, _ r2: Int) -> Double {
+        let b1 = r1 * rowStride, b2 = r2 * rowStride
+        var diff = 0
+        for x in x0..<x1 {
+            let p1 = b1 + x * 4, p2 = b2 + x * 4
+            diff += abs(Int(buf[p1]) - Int(buf[p2]))
+                + abs(Int(buf[p1 + 1]) - Int(buf[p2 + 1]))
+                + abs(Int(buf[p1 + 2]) - Int(buf[p2 + 2]))
+        }
+        return Double(diff) / Double(cols * 3)
+    }
+
+    var bestR = windowH - 1
+    var bestScore = Double.infinity
+    for r in 0..<windowH {
+        let s = rowSpread(r)
+        let up = r > 0 ? rowPairDiff(r, r - 1) : 0
+        let dn = r + 1 < windowH ? rowPairDiff(r, r + 1) : 0
+        let score = s + 0.5 * (up + dn) * 0.5
+        // 同等干净的留白行优先取靠下的，让每段尽量饱满。
+        if score <= bestScore + 0.15 {
+            if score < bestScore || r > bestR {
+                bestScore = min(bestScore, score)
+                bestR = r
+            }
+        }
+    }
+    return winStart + bestR
 }
 
 // Convert desktop coordinates into the target window's capture coordinates.

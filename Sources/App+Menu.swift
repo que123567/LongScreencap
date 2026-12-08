@@ -76,8 +76,14 @@ extension App {
     }
 
     func statusMenuHeader() -> String {
-        if capturing { return "截取中 · \(totalHeight) px · Esc 停止" }
-        if hasCapture { return "已截取 \(totalHeight) px · 未保存" }
+        if capturing {
+            if activeSegmentCount > 1 { return "截取中 · 第 \(activeSegmentCount) 段 · \(overallTotalHeight) px" }
+            return "截取中 · \(totalHeight) px · Esc 停止"
+        }
+        if hasCapture {
+            if segmentCount > 1 { return "已截取 \(segmentCount) 段 · 总高 \(overallTotalHeight) px" }
+            return "已截取 \(totalHeight) px · 未保存"
+        }
         return "LongScreencap"
     }
 

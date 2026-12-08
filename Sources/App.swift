@@ -2,8 +2,19 @@ import Cocoa
 import ScreenCaptureKit
 import Carbon
 
+/// 超过单段上限时封存到临时目录的分段 PNG 元数据。
+struct SealedSegment: Sendable {
+    let fileURL: URL
+    let width: Int
+    let height: Int
+}
+
 /// 主线程上的应用协调器。共享状态在此声明，各职责在对应扩展文件中实现。
 @MainActor final class App: NSObject, NSApplicationDelegate {
+    static let maxSegmentHeight = 60_000
+    static let maxSegmentPixels = 100_000_000
+    static let maxSegmentCount = 10
+
     var statusText = "图片仅在本机处理，无需联网。"
     var statusInfo: NSMenuItem?
     // 选区是窗口内逻辑点坐标，由采集层换算为实际像素。
@@ -33,10 +44,19 @@ import Carbon
     weak var activeSession: CaptureSession?
     var overlays: [NSWindow] = []
     var task: Task<Void, Never>?, filter: SCContentFilter?, config: SCStreamConfiguration?
-    // 延迟提交尾帧的拼接组装器 + 缓存的完整合成图；previous 仅在成功拼接后推进。
+    // 延迟提交尾帧的拼接组装器 + 缓存的当前段合成图；previous 仅在成功拼接后推进。
     var stitcher = StitchAssembler(), previous: [UInt8]?, totalHeight = 0
     var cachedStitchedImage: CGImage?
-    var hasCapture: Bool { !stitcher.isEmpty }
+    // 超长截图自动切段落盘：已封存分段 + 后台写盘中的任务 + 累计已封存高度。
+    var sealedSegments: [SealedSegment] = []
+    var sealTasks: [Task<SealedSegment?, Never>] = []
+    var sealedTotalHeight = 0
+    var tempSegmentDir: URL?
+    var currentSegmentIndex = 0
+    var activeSegmentCount: Int { sealedSegments.count + sealTasks.count + (stitcher.isEmpty ? 0 : 1) }
+    var segmentCount: Int { sealedSegments.count + (stitcher.isEmpty ? 0 : 1) }
+    var overallTotalHeight: Int { sealedTotalHeight + totalHeight }
+    var hasCapture: Bool { !stitcher.isEmpty || !sealedSegments.isEmpty }
     var item: NSStatusItem!
     var scrollPoint = CGPoint.zero
     var targetApp: NSRunningApplication?
@@ -101,4 +121,11 @@ import Carbon
     }
 
     @objc func show() { buildStatusMenu() }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let dir = tempSegmentDir {
+            try? FileManager.default.removeItem(at: dir)
+            tempSegmentDir = nil
+        }
+    }
 }

@@ -7,12 +7,20 @@ private var previewZoom: PreviewZoom = .fitWidth
 private weak var previewZoomControl: NSSegmentedControl?
 private weak var previewSaveButton: NSButton?
 private weak var previewCopyButton: NSButton?
+private weak var previewSegmentBar: NSView?
+private weak var previewSegmentDivider: NSBox?
+private var previewSegmentBarHeight: NSLayoutConstraint?
+private weak var previewSegmentSummary: NSTextField?
+private weak var previewSegmentLabel: NSTextField?
+private weak var previewPrevButton: NSButton?
+private weak var previewNextButton: NSButton?
 
-/// 支持预览窗内常用快捷键（⌘C 复制、⌘S 保存、⌘+/⌘-/⌘0 缩放、Esc 关闭）。
+/// 支持预览窗内常用快捷键（⌘C 复制、⌘S 保存、⌘+/⌘-/⌘0 缩放、←/→ 切段、Esc 关闭）。
 private final class PreviewPanel: NSPanel {
     var onCopy: (() -> Void)?
     var onZoomStep: ((Int) -> Void)?
     var onZoomReset: (() -> Void)?
+    var onSegmentStep: ((Int) -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -28,13 +36,22 @@ private final class PreviewPanel: NSPanel {
         return super.performKeyEquivalent(with: event)
     }
 
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.isEmpty {
+            if event.keyCode == 123 { onSegmentStep?(-1); return } // Left arrow
+            if event.keyCode == 124 { onSegmentStep?(1); return }  // Right arrow
+        }
+        super.keyDown(with: event)
+    }
+
     override func cancelOperation(_ sender: Any?) {
         orderOut(nil)
     }
 }
 
-// 大图 PNG 编码在后台线程执行，避免阻塞主线程。
-private func encodePNG(_ image: CGImage, to url: URL) -> Bool {
+// 大图 PNG 编码在后台线程执行，避免阻塞主线程（供分段封存与导出共用）。
+func encodePNG(_ image: CGImage, to url: URL) -> Bool {
     guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
     CGImageDestinationAddImage(destination, image, nil)
     return CGImageDestinationFinalize(destination)
@@ -74,8 +91,18 @@ extension App: NSWindowDelegate {
         }
     }
 
+    /// 读取指定分段（0-based）的 CGImage：已落盘分段按需从临时 PNG 解码，末段复用内存缓存。
+    func loadSegmentImage(at index: Int) -> CGImage? {
+        if index >= 0 && index < sealedSegments.count {
+            let url = sealedSegments[index].fileURL
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            return CGImageSourceCreateImageAtIndex(src, 0, nil)
+        }
+        return stitchImage()
+    }
+
     @objc func showPreview() {
-        guard hasCapture, let image = stitchImage() else { return }
+        guard hasCapture, segmentCount > 0 else { return }
         if previewWindow == nil {
             let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             let width: CGFloat, height: CGFloat
@@ -92,8 +119,65 @@ extension App: NSWindowDelegate {
             panel.onCopy = { [weak self] in self?.copyToClipboard() }
             panel.onZoomStep = { [weak self] delta in self?.stepPreviewZoom(delta) }
             panel.onZoomReset = { [weak self] in self?.setPreviewZoom(.fitWidth) }
+            panel.onSegmentStep = { [weak self] delta in self?.stepPreviewSegment(delta) }
 
             let content = panel.contentView!
+
+            // 顶部多段切换条（单段截图时高度折叠为 0 并隐藏，完全不干扰常规界面）。
+            let segBar = NSView()
+            segBar.translatesAutoresizingMaskIntoConstraints = false
+            let segBarH = segBar.heightAnchor.constraint(equalToConstant: 0)
+            segBar.isHidden = true
+
+            let segStack = NSStackView()
+            segStack.orientation = .horizontal
+            segStack.alignment = .centerY
+            segStack.spacing = 8
+            segStack.translatesAutoresizingMaskIntoConstraints = false
+
+            let segSummary = NSTextField(labelWithString: "")
+            segSummary.font = .systemFont(ofSize: 12, weight: .medium)
+            segSummary.textColor = .secondaryLabelColor
+            segSummary.lineBreakMode = .byTruncatingTail
+
+            let segSpacer = NSView()
+            segSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+            let prevBtn = NSButton(title: "上一段", target: self, action: #selector(prevPreviewSegment))
+            prevBtn.bezelStyle = .rounded
+            prevBtn.controlSize = .small
+            prevBtn.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: nil)
+            prevBtn.imagePosition = .imageLeading
+
+            let segLabel = NSTextField(labelWithString: "")
+            segLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+            segLabel.textColor = .labelColor
+            segLabel.alignment = .center
+
+            let nextBtn = NSButton(title: "下一段", target: self, action: #selector(nextPreviewSegment))
+            nextBtn.bezelStyle = .rounded
+            nextBtn.controlSize = .small
+            nextBtn.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
+            nextBtn.imagePosition = .imageTrailing
+
+            segStack.addArrangedSubview(segSummary)
+            segStack.addArrangedSubview(segSpacer)
+            segStack.addArrangedSubview(prevBtn)
+            segStack.addArrangedSubview(segLabel)
+            segStack.addArrangedSubview(nextBtn)
+            segBar.addSubview(segStack)
+            NSLayoutConstraint.activate([
+                segStack.leadingAnchor.constraint(equalTo: segBar.leadingAnchor, constant: 14),
+                segStack.trailingAnchor.constraint(equalTo: segBar.trailingAnchor, constant: -14),
+                segStack.centerYAnchor.constraint(equalTo: segBar.centerYAnchor),
+            ])
+            content.addSubview(segBar)
+
+            let topDivider = NSBox()
+            topDivider.boxType = .separator
+            topDivider.translatesAutoresizingMaskIntoConstraints = false
+            topDivider.isHidden = true
+            content.addSubview(topDivider)
 
             // 中性灰对比画布底色，确保纯白代码/网页长图的边界一目了然。
             let scroll = NSScrollView(frame: content.bounds)
@@ -173,9 +257,16 @@ extension App: NSWindowDelegate {
             content.addSubview(footer)
 
             NSLayoutConstraint.activate([
+                segBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                segBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                segBar.topAnchor.constraint(equalTo: content.topAnchor),
+                segBarH,
+                topDivider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                topDivider.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                topDivider.topAnchor.constraint(equalTo: segBar.bottomAnchor),
                 scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
                 scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                scroll.topAnchor.constraint(equalTo: content.topAnchor),
+                scroll.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
                 scroll.bottomAnchor.constraint(equalTo: divider.topAnchor),
                 divider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
                 divider.trailingAnchor.constraint(equalTo: content.trailingAnchor),
@@ -193,22 +284,59 @@ extension App: NSWindowDelegate {
             previewWindow = panel; previewImage = imageView; previewScroll = scroll
             previewSizeLabel = sizeLabel; previewReasonLabel = reasonLabel
             previewZoomControl = zoom; previewSaveButton = saveB; previewCopyButton = copyB
+            previewSegmentBar = segBar; previewSegmentDivider = topDivider; previewSegmentBarHeight = segBarH
+            previewSegmentSummary = segSummary; previewSegmentLabel = segLabel
+            previewPrevButton = prevBtn; previewNextButton = nextBtn
         }
-        guard let scroll = previewScroll, let imageView = previewImage else { return }
         previewZoom = .fitWidth
         previewZoomControl?.selectedSegment = 0
         previewSaveButton?.isEnabled = true
         previewCopyButton?.isEnabled = true
-        previewCopyButton?.title = "复制"
-        previewSizeLabel?.stringValue = "\(image.width) × \(image.height) px"
+        let clamped = min(max(0, currentSegmentIndex), max(0, segmentCount - 1))
+        displayPreviewSegment(at: clamped)
+        previewWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func displayPreviewSegment(at index: Int) {
+        guard let scroll = previewScroll, let imageView = previewImage,
+              let image = loadSegmentImage(at: index) else { return }
+        currentSegmentIndex = index
+        let count = segmentCount
+        let isMulti = count > 1
+        previewSegmentBar?.isHidden = !isMulti
+        previewSegmentDivider?.isHidden = !isMulti
+        previewSegmentBarHeight?.constant = isMulti ? 38 : 0
+        if isMulti {
+            previewSegmentSummary?.stringValue = "超长自动分段 · 共 \(count) 段 · 总高 \(overallTotalHeight) px"
+            previewSegmentLabel?.stringValue = "第 \(index + 1) / \(count) 段"
+            previewPrevButton?.isEnabled = index > 0
+            previewNextButton?.isEnabled = index + 1 < count
+            previewSizeLabel?.stringValue = "第 \(index + 1)/\(count) 段 · \(image.width) × \(image.height)"
+            previewCopyButton?.title = "复制本段"
+            previewSaveButton?.title = "保存 \(count) 段 PNG…"
+        } else {
+            previewSizeLabel?.stringValue = "\(image.width) × \(image.height) px"
+            previewCopyButton?.title = "复制"
+            previewSaveButton?.title = "保存 PNG…"
+        }
         let reasonText = stopReason.isEmpty ? "截取完成" : stopReason
         previewReasonLabel?.stringValue = reasonText
         previewReasonLabel?.toolTip = reasonText
         imageView.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
         layoutPreview()
         scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, imageView.frame.height - scroll.contentSize.height)))
-        previewWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func prevPreviewSegment() { stepPreviewSegment(-1) }
+    @objc private func nextPreviewSegment() { stepPreviewSegment(1) }
+
+    private func stepPreviewSegment(_ delta: Int) {
+        guard segmentCount > 1 else { return }
+        let next = min(segmentCount - 1, max(0, currentSegmentIndex + delta))
+        if next != currentSegmentIndex {
+            displayPreviewSegment(at: next)
+        }
     }
 
     private func setPreviewZoom(_ mode: PreviewZoom) {
@@ -263,6 +391,7 @@ extension App: NSWindowDelegate {
     }
 
     func clearResult() {
+        clearSealedSegments()
         stitcher.reset(); cachedStitchedImage = nil; previous = nil; totalHeight = 0; stopReason = ""
         previewWindow?.orderOut(nil)
         buildStatusMenu()
@@ -271,10 +400,11 @@ extension App: NSWindowDelegate {
     /// 较长截图点击放弃前给轻量确认，避免误触丢失半分钟滚动成果。
     @objc func discardWithConfirmation() {
         guard hasCapture else { return }
-        if totalHeight > 3000 {
+        if overallTotalHeight > 3000 {
             let alert = NSAlert()
             alert.messageText = "确定放弃当前截图？"
-            alert.informativeText = "已截取 \(totalHeight) px 高度，放弃后无法恢复。"
+            let segDesc = segmentCount > 1 ? "共 \(segmentCount) 段、" : ""
+            alert.informativeText = "已截取 \(segDesc)\(overallTotalHeight) px 高度，放弃后无法恢复。"
             alert.alertStyle = .warning
             alert.addButton(withTitle: "放弃截图")
             alert.addButton(withTitle: "取消")
@@ -283,39 +413,53 @@ extension App: NSWindowDelegate {
         discard()
     }
 
-    /// 后台编码 PNG 写入系统剪贴板，不阻塞主线程，复制后保留预览供继续保存。
+    /// 后台编码 PNG 写入系统剪贴板（多段时复制当前预览段；已落盘段直读零重编码）。
     @objc func copyToClipboard() {
         guard hasCapture else { setStatus("没有可复制的截图。"); return }
-        guard let image = stitchImage() else {
+        let idx = min(max(0, currentSegmentIndex), max(0, segmentCount - 1))
+        let isMulti = segmentCount > 1
+        let defaultTitle = isMulti ? "复制本段" : "复制"
+        let sealedCopy: SealedSegment? = (idx < sealedSegments.count) ? sealedSegments[idx] : nil
+        let memImage: CGImage? = (sealedCopy == nil) ? stitchImage() : nil
+        guard sealedCopy != nil || memImage != nil else {
             showToast("图片过大，无法分配内存", symbol: "exclamationmark.triangle")
             return
         }
+        let width = sealedCopy?.width ?? memImage!.width
+        let height = sealedCopy?.height ?? memImage!.height
         previewCopyButton?.isEnabled = false
         previewCopyButton?.title = "复制中…"
-        let width = image.width, height = image.height
         Task.detached(priority: .userInitiated) {
-            let pngData = encodePNGData(image)
+            let pngData: Data?
+            if let seg = sealedCopy {
+                pngData = try? Data(contentsOf: seg.fileURL)
+            } else if let img = memImage {
+                pngData = encodePNGData(img)
+            } else {
+                pngData = nil
+            }
             await MainActor.run {
                 if let pngData {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setData(pngData, forType: .png)
-                    Log.write("copied \(width)x\(height) to clipboard (\(pngData.count) bytes)")
-                    self.setStatus("已复制 \(width) × \(height) 到剪贴板")
-                    self.showToast("已复制到剪贴板（\(width) × \(height)）", symbol: "checkmark.circle.fill")
+                    let label = isMulti ? "第 \(idx + 1) 段（\(width) × \(height)）" : "\(width) × \(height)"
+                    Log.write("copied \(label) to clipboard (\(pngData.count) bytes)")
+                    self.setStatus("已复制 \(label) 到剪贴板")
+                    self.showToast("已复制到剪贴板（\(label)）", symbol: "checkmark.circle.fill")
                     previewCopyButton?.isEnabled = true
                     previewCopyButton?.title = "已复制 ✓"
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
                         if previewCopyButton?.title == "已复制 ✓" {
-                            previewCopyButton?.title = "复制"
+                            previewCopyButton?.title = defaultTitle
                         }
                     }
                 } else {
                     self.setStatus("复制失败，请尝试保存为 PNG。")
                     self.showToast("复制失败，请尝试保存为 PNG", symbol: "exclamationmark.triangle")
                     previewCopyButton?.isEnabled = true
-                    previewCopyButton?.title = "复制"
+                    previewCopyButton?.title = defaultTitle
                 }
             }
         }
@@ -323,29 +467,88 @@ extension App: NSWindowDelegate {
 
     @objc func save() {
         guard hasCapture else { setStatus("没有可保存的截图。"); return }
-        guard let image = stitchImage() else { setStatus("图片过大，无法分配内存。"); return }
+        let count = segmentCount
         let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
         let panel = NSSavePanel(); panel.allowedContentTypes = [.png]
-        panel.message = "\(image.width) × \(image.height) px · PNG"
         panel.nameFieldStringValue = "LongScreencap \(formatter.string(from: Date())).png"
+
+        if count <= 1 {
+            guard let image = stitchImage() else { setStatus("图片过大，无法分配内存。"); return }
+            panel.message = "\(image.width) × \(image.height) px · PNG"
+            NSApp.activate(ignoringOtherApps: true)
+            guard panel.runModal() == .OK, let url = panel.url else { setStatus("截图已保留，可从菜单再次保存。"); return }
+            previewSaveButton?.isEnabled = false
+            setStatus("正在保存 PNG…")
+            let width = image.width, height = image.height
+            Task.detached {
+                let ok = encodePNG(image, to: url)
+                await MainActor.run {
+                    if ok {
+                        Log.write("saved \(width)x\(height) to \(url.lastPathComponent)")
+                        self.setStatus("已保存 \(width) × \(height) PNG")
+                        self.showToast("已保存 \(url.lastPathComponent)", symbol: "checkmark.circle.fill")
+                        self.clearResult()
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } else {
+                        Log.write("save failed for \(url.path)")
+                        self.setStatus("保存失败，截图仍保留，可重试。")
+                        self.showToast("保存失败，截图已保留可重试", symbol: "exclamationmark.triangle")
+                        previewSaveButton?.isEnabled = true
+                    }
+                }
+            }
+            return
+        }
+
+        // 多段批量保存：选定基础文件名后自动输出 _01.png … _NN.png。
+        let sealedSnapshot = sealedSegments
+        let tailImage = stitcher.isEmpty ? nil : stitchImage()
+        let totalH = overallTotalHeight
+        let lastTag = String(format: "%02d", count)
+        panel.message = "共 \(count) 段（总高 \(totalH) px），将自动保存为 _01.png … _\(lastTag).png"
         NSApp.activate(ignoringOtherApps: true)
-        guard panel.runModal() == .OK, let url = panel.url else { setStatus("截图已保留，可从菜单再次保存。"); return }
+        guard panel.runModal() == .OK, let baseURL = panel.url else { setStatus("截图已保留，可从菜单再次保存。"); return }
+        let dir = baseURL.deletingLastPathComponent()
+        let stem = baseURL.deletingPathExtension().lastPathComponent
         previewSaveButton?.isEnabled = false
-        setStatus("正在保存 PNG…")
-        let width = image.width, height = image.height
-        Task.detached {
-            let ok = encodePNG(image, to: url)
-            await MainActor.run {
-                if ok {
-                    Log.write("saved \(width)x\(height) to \(url.lastPathComponent)")
-                    self.setStatus("已保存 \(width) × \(height) PNG")
-                    self.showToast("已保存 \(url.lastPathComponent)", symbol: "checkmark.circle.fill")
-                    self.clearResult()
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
+        setStatus("正在保存 \(count) 张分段 PNG…")
+
+        Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var savedURLs: [URL] = []
+            var allOK = true
+            for (i, seg) in sealedSnapshot.enumerated() {
+                let dest = dir.appendingPathComponent(String(format: "%@_%02d.png", stem, i + 1))
+                do {
+                    if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                    try fm.copyItem(at: seg.fileURL, to: dest)
+                    savedURLs.append(dest)
+                } catch {
+                    allOK = false
+                    break
+                }
+            }
+            if allOK, let tail = tailImage {
+                let dest = dir.appendingPathComponent(String(format: "%@_%02d.png", stem, sealedSnapshot.count + 1))
+                if encodePNG(tail, to: dest) {
+                    savedURLs.append(dest)
                 } else {
-                    Log.write("save failed for \(url.path)")
-                    self.setStatus("保存失败，截图仍保留，可重试。")
-                    self.showToast("保存失败，截图已保留可重试", symbol: "exclamationmark.triangle")
+                    allOK = false
+                }
+            }
+            let finalOK = allOK
+            let finalURLs = savedURLs
+            await MainActor.run {
+                if finalOK && !finalURLs.isEmpty {
+                    Log.write("saved \(finalURLs.count) segmented PNGs (totalHeight=\(totalH)) to \(dir.path)")
+                    self.setStatus("已保存 \(finalURLs.count) 张分段 PNG（总高 \(totalH) px）")
+                    self.showToast("已保存 \(finalURLs.count) 张分段 PNG", symbol: "checkmark.circle.fill")
+                    self.clearResult()
+                    NSWorkspace.shared.activateFileViewerSelecting(finalURLs)
+                } else {
+                    Log.write("segmented save failed at \(dir.path)")
+                    self.setStatus("分段保存失败，截图仍保留，可重试。")
+                    self.showToast("分段保存失败，截图已保留可重试", symbol: "exclamationmark.triangle")
                     previewSaveButton?.isEnabled = true
                 }
             }

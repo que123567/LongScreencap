@@ -397,3 +397,37 @@ let expectedIde = ideCodeDocument(0, height: 600 + 770)
 assert(ideAssembler.allParts().flatMap { sourceBytes($0) } == sourceBytes(expectedIde),
        "IDE fast scroll + backtrack must stitch byte-for-byte identically with zero missing or duplicated rows")
 print("PASS: IDE code page fast scroll + backtrack stitches byte-for-byte cleanly without false 8px peeling")
+
+// 验证分段封存（sealSegment）：
+// 1. 封存前一段 + 后续继续滚动的剩余段，合在一起与整张未切分长图逐字节完全一致（零丢行零重复）；
+// 2. 智能留白切分优先落在空白行隙中，不会把文字行拦腰切开。
+do {
+    var segAssembler = StitchAssembler()
+    segAssembler.start(with: ideCodeDocument(0, height: 600))
+    for off in [180, 360, 540, 720] {
+        assert(segAssembler.append(ideCodeDocument(off, height: 600), shift: 180))
+    }
+    let heightBeforeSeal = segAssembler.totalHeight
+    let sealedParts = segAssembler.sealSegment(maxSearchFromBottom: 120)
+    assert(sealedParts != nil, "sealSegment must succeed when committed height >= 64")
+    let sealedImage = stitchParts(sealedParts!)!
+    assert(sealedImage.height + segAssembler.totalHeight == heightBeforeSeal,
+           "Total pixel height must be strictly conserved across sealSegment")
+    // ideCodeDocument 每 42px 一行（lineIdx % 4 == 3 为整行空行；其余行文字在 12..<30，0..<12 与 30..<42 为留白）。
+    let cutLine = sealedImage.height / 42
+    let cutInLine = sealedImage.height % 42
+    assert(cutLine % 4 == 3 || cutInLine < 12 || cutInLine >= 30,
+           "Smart blank-row split should land in whitespace gap, not middle of text line (line=\(cutLine), inLine=\(cutInLine))")
+
+    // 继续滚动追加更多帧，并验证两段拼接后与整图逐字节完全一致。
+    for off in [900, 1080] {
+        assert(segAssembler.append(ideCodeDocument(off, height: 600), shift: 180))
+    }
+    let part2Image = stitchParts(segAssembler.allParts())!
+    let combined = stitchParts([sealedImage, part2Image])!
+    let expectedFull = ideCodeDocument(0, height: 600 + 1080)
+    assert(combined.height == expectedFull.height)
+    assert(sourceBytes(combined) == sourceBytes(expectedFull),
+           "Sealed segment + continued segment must reconstruct full image byte-for-byte")
+    print("PASS: sealSegment conserves exact pixels, avoids slicing text lines, and resumes seamlessly")
+}

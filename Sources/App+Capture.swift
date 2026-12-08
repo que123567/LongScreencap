@@ -158,8 +158,72 @@ extension App {
         event?.post(tap: .cghidEventTap)
     }
 
+    /// 清理所有已封存的临时分段文件与后台写盘任务。
+    func clearSealedSegments() {
+        for task in sealTasks { task.cancel() }
+        sealTasks.removeAll()
+        sealedSegments.removeAll()
+        sealedTotalHeight = 0
+        currentSegmentIndex = 0
+        if let dir = tempSegmentDir {
+            try? FileManager.default.removeItem(at: dir)
+            tempSegmentDir = nil
+        }
+    }
+
+    func hudProgressText() -> String {
+        let sealed = sealedSegments.count + sealTasks.count
+        if sealed > 0 {
+            return "第 \(sealed + 1) 段 · \(overallTotalHeight) px"
+        }
+        return "已截取 \(totalHeight) px"
+    }
+
+    /// 即将超出单段上限（60,000px 或 1 亿像素）时，将当前已提交内容在留白行处封存落盘并释放内存，
+    /// 返回 true 表示可以继续追加当前帧；仅在已达最大分段上限（10 段）或无法切分时返回 false。
+    func trySealSegmentIfNeeded(nextShift: Int, width: Int) -> Bool {
+        guard totalHeight + nextShift > App.maxSegmentHeight || (totalHeight + nextShift) * width > App.maxSegmentPixels else {
+            return true
+        }
+        let sealedCount = sealedSegments.count + sealTasks.count
+        if sealedCount + 1 >= App.maxSegmentCount {
+            return false
+        }
+        guard let sealedParts = stitcher.sealSegment() else {
+            return false
+        }
+        let sealedH = sealedParts.reduce(0) { $0 + $1.height }
+        let sealedW = sealedParts.first?.width ?? width
+        sealedTotalHeight += sealedH
+        totalHeight = stitcher.totalHeight
+        cachedStitchedImage = nil
+
+        let dir: URL
+        if let existing = tempSegmentDir {
+            dir = existing
+        } else {
+            let created = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LongScreencap-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: created, withIntermediateDirectories: true)
+            tempSegmentDir = created
+            dir = created
+        }
+        let partNo = sealedCount + 1
+        let fileURL = dir.appendingPathComponent(String(format: "part_%02d.png", partNo))
+        Log.write("sealing segment #\(partNo) \(sealedW)x\(sealedH) -> \(fileURL.lastPathComponent), carry=\(totalHeight)")
+        let writeTask = Task.detached(priority: .utility) { () -> SealedSegment? in
+            guard let img = stitchParts(sealedParts) else { return nil }
+            guard encodePNG(img, to: fileURL) else { return nil }
+            return SealedSegment(fileURL: fileURL, width: img.width, height: img.height)
+        }
+        sealTasks.append(writeTask)
+        setStatus("已自动切入第 \(partNo + 1) 段（前 \(partNo) 段已落盘）")
+        return true
+    }
+
     /// 每次截图只创建一个会话；所有退出路径最终释放采集流并恢复菜单。
     func begin() {
+        clearSealedSegments()
         stitcher.reset(); cachedStitchedImage = nil; previous = nil; totalHeight = 0
         discardPending = false
         sessionAutomatic = automatic
@@ -183,7 +247,7 @@ extension App {
             @MainActor func flushDeferredCommit() {
                 guard let pending = deferredCommit else { return }
                 deferredCommit = nil
-                if totalHeight + pending.shift > 60000 || (totalHeight + pending.shift) * pending.image.width > 100_000_000 {
+                guard trySealSegmentIfNeeded(nextShift: pending.shift, width: pending.image.width) else {
                     return
                 }
                 if stitcher.append(pending.image, shift: pending.shift, detectedBottomInset: pending.overlay) {
@@ -257,7 +321,7 @@ extension App {
                         }
                         if !sessionAutomatic, let pending = deferredCommit, Date().timeIntervalSince(pending.at) > 0.18 {
                             flushDeferredCommit()
-                            hudProgress.stringValue = "已截取 \(totalHeight) px"
+                            hudProgress.stringValue = hudProgressText()
                             setStatus("手动滚动 · 请继续向下滚动 · Esc 保存")
                         }
                         try await Task.sleep(nanoseconds: sessionAutomatic ? 200_000_000 : 20_000_000)
@@ -349,11 +413,11 @@ extension App {
                         recovery.recovered()
                         if d > 0 {
                             unchanged = 0
-                            if totalHeight + d > 60000 || (totalHeight + d) * image.width > 100_000_000 {
-                                // 到顶直接收官进预览，不再无限暂停等待。
+                            if !trySealSegmentIfNeeded(nextShift: d, width: image.width) {
+                                // 已达最大分段上限（10 段），直接收官进预览。
                                 deferredCommit = nil
-                                stopReason = "已达长度上限（60,000 px / 1 亿像素）自动结束"
-                                Log.write("length cap at \(totalHeight) + \(d)")
+                                stopReason = "已达最大分段上限（\(App.maxSegmentCount) 段）自动结束"
+                                Log.write("max segment cap at segments=\(activeSegmentCount) height=\(overallTotalHeight) + \(d)")
                                 finish(); break
                             }
                             let overlay = reference.map { detectBottomOverlay($0, data, height: image.height, shift: d) } ?? 0
@@ -409,7 +473,7 @@ extension App {
                         Log.write("first frame \(image.width)x\(image.height)")
                     }
                     statusHeader?.title = statusMenuHeader()
-                    hudProgress.stringValue = "已截取 \(totalHeight) px"
+                    hudProgress.stringValue = hudProgressText()
                     setStatus(sessionAutomatic ? "自动滚动中 · Esc 停止并预览" : "请向下滚动 · 停顿不结束 · Esc 保存")
                     if lastThumb == nil || Date().timeIntervalSince(lastThumb!) > 0.6 {
                         lastThumb = Date(); refreshThumbnail()
@@ -448,8 +512,18 @@ extension App {
             }
             self.activeSession = nil
             self.filter = nil
+            // 等待所有后台分段写盘完成，确保预览和批量保存拿到完整分段列表。
+            let pendingSeals = sealTasks
+            sealTasks.removeAll()
+            for t in pendingSeals {
+                if let seg = await t.value {
+                    sealedSegments.append(seg)
+                }
+            }
+            // 重新以实际成功落盘的分段为准计算已封存总高。
+            sealedTotalHeight = sealedSegments.reduce(0) { $0 + $1.height }
             phase = .idle
-            Log.write("capture ended reason=\"\(stopReason)\" parts=\(stitcher.partCount) height=\(totalHeight)")
+            Log.write("capture ended reason=\"\(stopReason)\" segments=\(segmentCount) height=\(overallTotalHeight)")
             task = nil
             distanceSlider?.isEnabled = automatic
             hideHUD()
@@ -463,26 +537,18 @@ extension App {
             }
             show()
             if hasCapture {
-                // 后台预先合成最终长图，避免 100M 像素级长图阻塞主线程弹出预览。
+                // 后台预先合成当前（最后）分段，避免 100M 像素级长图阻塞主线程弹出预览。
                 let partsSnapshot = stitcher.allParts()
                 let heightSnapshot = totalHeight
-                if cachedStitchedImage == nil, let first = partsSnapshot.first, heightSnapshot > 0 {
+                if cachedStitchedImage == nil, !partsSnapshot.isEmpty, heightSnapshot > 0 {
                     let stitched = await Task.detached(priority: .userInitiated) { () -> CGImage? in
-                        guard let ctx = CGContext(data: nil, width: first.width, height: heightSnapshot, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-                        ctx.interpolationQuality = .none
-                        ctx.setShouldAntialias(false)
-                        ctx.setBlendMode(.copy)
-                        var y = heightSnapshot
-                        for part in partsSnapshot {
-                            y -= part.height
-                            ctx.draw(part, in: CGRect(x: 0, y: y, width: part.width, height: part.height))
-                        }
-                        return ctx.makeImage()
+                        stitchParts(partsSnapshot)
                     }.value
                     if hasCapture && totalHeight == heightSnapshot {
                         cachedStitchedImage = stitched
                     }
                 }
+                currentSegmentIndex = 0
                 showPreview()
             }
         }
