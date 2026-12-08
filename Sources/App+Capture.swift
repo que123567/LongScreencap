@@ -4,36 +4,44 @@ import Carbon
 
 // 框选、自动/手动滚动和截图生命周期。
 extension App {
-    /// 仅设置请求标记，由循环在两帧之间撤销，避免干扰正在进行的拼接。
-    // Remove the last appended strip, restore the previous frame's pixels and
-    // scroll the target back so capture can continue from a known overlap.
-    @objc func undoLastFrame() {
-        guard capturing, parts.count > 1, !pixelHistory.isEmpty else { return }
-        undoPending = true
-    }
-
     @objc func discard() {
-        guard capturing || !parts.isEmpty else { return }
+        guard capturing || hasCapture else { return }
         discardPending = true
         if capturing { stopCapture() } else { clearResult(); setStatus("已放弃当前截图。"); show() }
     }
 
     /// 取消工作任务后仍保持 stopping，直到异步流停止，避免启动新会话时重入。
     func stopCapture() {
-        if let escapeHotKey { UnregisterEventHotKey(escapeHotKey); self.escapeHotKey = nil }
-        capturing = false; stopping = true; task?.cancel()
-        item.button?.title = ""
+        unregisterStopHotkeys()
+        phase = .stopping; task?.cancel()
+        Log.write("stopCapture reason=\(stopReason)")
         buildStatusMenu()
+    }
+
+    // 停止类热键只在截取中注册；切到其他应用时注销，
+    // 让 Esc 在那里恢复正常功能。重复调用是幂等的。
+    func registerStopHotkeys() {
+        if hotKey == nil {
+            RegisterEventHotKey(UInt32(kVK_ANSI_X), UInt32(cmdKey | shiftKey), EventHotKeyID(signature:0x4C534352,id:1), GetApplicationEventTarget(), 0, &hotKey)
+        }
+        if escapeHotKey == nil {
+            RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature:0x4C534352,id:2), GetApplicationEventTarget(), 0, &escapeHotKey)
+        }
+    }
+
+    func unregisterStopHotkeys() {
+        if let hotKey { UnregisterEventHotKey(hotKey); self.hotKey = nil }
+        if let escapeHotKey { UnregisterEventHotKey(escapeHotKey); self.escapeHotKey = nil }
     }
 
     @objc func selectArea() {
         guard !capturing && !selecting && !stopping else { return }
-        if !parts.isEmpty { showPreview(); return }
+        if hasCapture { showPreview(); return }
         guard !automatic || AXIsProcessTrusted() else {
             setStatus("自动滚动尚不可用：系统对当前进程的辅助功能检查返回未允许。请检查系统设置中的应用路径；这里不会再次弹出授权申请。")
             return
         }
-        selecting = true
+        phase = .selecting
         for screen in NSScreen.screens { showRegionSelector(screen) }
     }
 
@@ -44,19 +52,21 @@ extension App {
         let view = SelectionView(frame:NSRect(origin:.zero,size:screen.frame.size)); overlay.contentView = view
         view.done = { [weak self] rect in
             guard let self else { return }
-            self.overlays.forEach { $0.orderOut(nil) }; self.overlays.removeAll(); self.selecting = false
+            self.overlays.forEach { $0.orderOut(nil) }; self.overlays.removeAll(); self.phase = .idle
             guard let rect else { self.show(); return }
-            self.selecting = true
+            self.phase = .selecting
             self.captureScreenFrame = screen.frame
             let cfg = SCStreamConfiguration()
             cfg.sourceRect = CGRect(x:rect.minX,y:screen.frame.height-rect.maxY,width:rect.width,height:rect.height)
-            cfg.width = Int(rect.width * screen.backingScaleFactor); cfg.height = Int(rect.height * screen.backingScaleFactor); cfg.showsCursor = false
+            // 尺寸不在这里写死；定位到目标窗口后必然用窗口像素尺寸覆盖。
+            cfg.showsCursor = false
             self.config = cfg
             let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber).uint32Value
             let bounds = CGDisplayBounds(id)
             self.scrollPoint = CGPoint(x:bounds.minX+rect.midX,y:bounds.minY+screen.frame.height-rect.midY)
             Task { @MainActor in
-            defer { self.selecting = false; self.buildStatusMenu() }
+            // begin() 在同一作用域内会把阶段推进到 capturing；只在仍处于框选准备时才回落。
+            defer { if self.phase == .selecting { self.phase = .idle }; self.buildStatusMenu() }
             try? await Task.sleep(nanoseconds:200_000_000)
             var element: AXUIElement?
             var pid: pid_t = 0
@@ -110,7 +120,7 @@ extension App {
         overlay.makeKeyAndOrderFront(nil); overlay.makeFirstResponder(view)
     }
 
-    func scrollDown(fraction: Double = 0.60) {
+    func scrollDown(fraction: Double) {
         guard capturing, automatic, config != nil else { return }
         let step = Int32(max(1, captureCrop.height * abs(fraction)))
         // A positioned wheel event targets the selected scroll pane without clicking links.
@@ -121,14 +131,14 @@ extension App {
 
     /// 每次截图只创建一个会话；所有退出路径最终释放采集流并恢复菜单。
     func begin() {
-        parts = []; previous = nil; totalHeight = 0; pixelHistory = []
-        discardPending = false; undoPending = false
-        capturing = true; stopReason = ""
+        stitcher.reset(); cachedStitchedImage = nil; previous = nil; totalHeight = 0
+        discardPending = false
+        phase = .capturing; stopReason = ""
+        Log.write("begin mode=\(automatic ? "auto" : "manual") fps=\(frameRate) fraction=\(scrollFraction) crop=\(captureCrop)")
         distanceSlider?.isEnabled = false
-        item.button?.title = ""
         buildStatusMenu()
         showHUD()
-        RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature:0x4C534352,id:2), GetApplicationEventTarget(), 0, &escapeHotKey)
+        registerStopHotkeys()
         targetApp?.activate(options: [])
         let session = CaptureSession()
         session.buffersFrames = !automatic
@@ -136,58 +146,134 @@ extension App {
         session.cropInPoints = captureCrop
         session.windowSize = captureWindowSize
         task = Task {
+            // 手动模式下暂存小步长候选帧，累计达到最小提交步长或停顿/结束时再一次性提交，
+            // 避免 60fps 下产生数百个极薄碎片。
+            var deferredCommit: (image: CGImage, data: [UInt8], shift: Int, overlay: Int, at: Date)?
+            @MainActor func flushDeferredCommit() {
+                guard let pending = deferredCommit else { return }
+                deferredCommit = nil
+                if totalHeight + pending.shift > 60000 || (totalHeight + pending.shift) * pending.image.width > 100_000_000 {
+                    return
+                }
+                if stitcher.append(pending.image, shift: pending.shift, detectedBottomInset: pending.overlay) {
+                    totalHeight = stitcher.totalHeight
+                    cachedStitchedImage = nil
+                    self.previous = pending.data
+                    Log.write("append(deferred) d=\(pending.shift) overlay=\(pending.overlay) total=\(totalHeight)")
+                }
+            }
             do {
                 guard let filter, let config else { throw NSError(domain: "LongScreenshot", code: 1, userInfo: [NSLocalizedDescriptionKey: "缺少截图区域"]) }
                 try await session.start(filter: filter, configuration: config)
                 try Task.checkCancellation()
-                try await Task.sleep(nanoseconds:automatic ? 800_000_000 : 30_000_000)
-                var unchanged = 0, failures = 0
+                try await Task.sleep(nanoseconds:automatic ? 200_000_000 : 30_000_000)
+                var unchanged = 0, failures = 0, unstable = 0
                 var recovery = ScrollRecovery(fraction:scrollFraction)
+                var seqBeforeScroll: UInt64?
+                var lastScrollTime: Date?
                 let started = Date()
                 while !Task.isCancelled && capturing {
-                    // Undo is requested from the HUD (same MainActor) and
-                    // executed here at a safe point between iterations.
-                    if undoPending {
-                        undoPending = false
-                        if parts.count > 1, let restored = pixelHistory.popLast(), let removed = parts.last {
-                            let d = removed.height
-                            parts.removeLast()
-                            previous = restored
-                            session.resetPending()
-                            totalHeight -= d
-                            unchanged = 0; failures = 0
-                            scrollDown(fraction: -Double(d) / Double(captureCrop.height))
-                            hudProgress.stringValue = "已截取 \(totalHeight) px"
-                            lastThumb = nil
-                            refreshThumbnail()
-                            lastThumb = Date()
-                        }
-                        continue
-                    }
                     if let targetApp, NSWorkspace.shared.frontmostApplication?.processIdentifier != targetApp.processIdentifier {
+                        // 切走目标应用时注销停止热键，让 Esc 在前台应用里恢复正常功能。
+                        unregisterStopHotkeys()
                         setStatus("已暂停 · 返回目标继续")
                         try await Task.sleep(nanoseconds:900_000_000)
                         continue
                     }
-                    let sampled = automatic ? try await session.stableSnapshot() : try session.nextSnapshot()
-                    guard let image = sampled else {
+                    registerStopHotkeys()
+                    // 自动模式的稳定快照已带采样像素；手动模式仍在 detached 里现算。
+                    var sampledData: [UInt8]?
+                    let sampledImage: CGImage?
+                    if automatic {
+                        let hit = try await session.stableSnapshot(after: seqBeforeScroll)
+                        sampledImage = hit?.image; sampledData = hit?.data
+                    } else {
+                        sampledImage = try session.nextSnapshot()
+                    }
+                    guard let image = sampledImage else {
                         if previous == nil && Date().timeIntervalSince(started) > 12 {
                             stopReason = "采集已启动但未收到画面，已停止"; finish(); break
                         }
-                        if automatic { setStatus("等待滚动动画结束 · Esc") }
+                        if automatic {
+                            unstable += 1
+                            // 大面积动画会让稳定快照永远落空（每次约 1.2 秒）；
+                            // 约 10 秒仍无稳定帧时与匹配失败一样转手动，不再死等。
+                            if unstable >= 8 {
+                                unstable = 0
+                                automatic = false
+                                session.buffersFrames = true
+                                session.resetPending()
+                                Log.write("no stable frame for ~10s; switched to manual")
+                                setStatus("画面持续变化，无法自动定位 · 已转手动，请手动滚动 · Esc 保存")
+                                continue
+                            }
+                            setStatus("等待滚动动画结束 · Esc")
+                        }
+                        if !automatic, let pending = deferredCommit, Date().timeIntervalSince(pending.at) > 0.18 {
+                            flushDeferredCommit()
+                            hudProgress.stringValue = "已截取 \(totalHeight) px · 手动滚动"
+                            setStatus("手动滚动 · 已截取 \(totalHeight) 像素高度")
+                        }
                         try await Task.sleep(nanoseconds:automatic ? 200_000_000 : 20_000_000)
                         continue
                     }
+                    unstable = 0
                     try Task.checkCancellation()
                     let reference = previous
-                    let (data, matched) = await Task.detached(priority: .userInitiated) {
-                        let data = pixels(image)
-                        return (data, reference.flatMap { displacement($0,data,height:image.height) })
+                    // detached 闭包读不了 MainActor 状态，反向探测开关先取成值。
+                    let wantReverse = !automatic
+                    let (data, matched, reverse) = await Task.detached(priority: .userInitiated) {
+                        let data = sampledData ?? pixels(image)
+                        guard let reference else { return (data, nil as Int?, nil as Int?) }
+                        let pair = displacementPair(reference, data, height: image.height, wantReverse: wantReverse)
+                        return (data, pair.forward, pair.reverse)
                     }.value
                     try Task.checkCancellation()
-                    if let previous {
-                        guard let d = matched else {
+                    if previous != nil {
+                        // 正反向同时匹配说明内容近似周期重复，追加有重复风险：
+                        // 手动模式暂停并说明；自动模式按匹配失败走既有恢复。
+                        var effective = matched
+                        if let r = reverse, r > 0 {
+                            if matched == nil && !automatic {
+                                failures = 0
+                                setStatus("已截取末尾上方 \(r) px · 不会重复拼接 · 回到底部继续 · Esc 保存")
+                                // 手动模式不长睡，避免 60fps 帧队列积压导致回滚延迟或顶爆丢帧。
+                                try await Task.sleep(nanoseconds: 1_000_000)
+                                continue
+                            }
+                            if matched != nil {
+                                if automatic {
+                                    Log.write("ambiguous periodic content: forward=\(matched!) reverse=\(r); treating as failure")
+                                    effective = nil
+                                } else {
+                                    failures = 0
+                                    setStatus("内容近似周期重复，为避免重复拼接已暂停 · 请继续滚动 · Esc 保存")
+                                    try await Task.sleep(nanoseconds: 1_000_000)
+                                    continue
+                                }
+                            }
+                        }
+                        // 双向消歧漏网的情形：反向匹配被歧义守卫拒绝、正向却多走了一个周期，
+                        // 把锚点末尾已拼接的内容又选中一次。逐段剥掉重复周期；
+                        // 剥光说明该匹配完全不可信，按失败处理，不会追加。
+                        if let m = effective, m >= 12, let reference {
+                            var d = m, peels = 0
+                            while peels < 3 {
+                                let delta = repeatedTailLength(data, reference, height: image.height, shift: d)
+                                if delta == 0 { break }
+                                Log.write("peeled repeated period \(delta): shift \(d) -> \(d-delta) at height=\(totalHeight)")
+                                d -= delta
+                                peels += 1
+                                if d < 1 { break }
+                            }
+                            effective = d >= 1 ? d : nil
+                        }
+                        guard let d = effective else {
                             failures += 1
+                            // 手动模式 1ms 一帧，失败会连续刷屏；节流防止 1MB 日志被截断。
+                            if failures <= 3 || failures % 20 == 0 {
+                                Log.write("match failed #\(failures) height=\(totalHeight)")
+                            }
                             setStatus("等待画面稳定 · ⌘⇧X")
                             if automatic && failures >= 2, let fraction = recovery.backtrackFraction() {
                                 setStatus("自动回退重试 · Esc")
@@ -199,6 +285,7 @@ extension App {
                                     automatic = false
                                     session.buffersFrames = true
                                     session.resetPending()
+                                    Log.write("match failed after 3 backtracks; switched to manual")
                                     setStatus("已转手动 · 向上稍退恢复 · Esc 保存")
                                 } else if !automatic && failures >= 4 {
                                     setStatus("画面重叠不足 · 请向上回滚到预览末尾，再向下继续 · Esc 结束")
@@ -213,47 +300,83 @@ extension App {
                         if d > 0 {
                             unchanged = 0
                             if totalHeight + d > 60000 || (totalHeight+d)*image.width > 100_000_000 {
-                                setStatus("已到图片尺寸上限，暂停滚动，请按 Esc 保存。")
-                                try await Task.sleep(nanoseconds:900_000_000)
-                                continue
+                                // 到顶直接收官进预览，不再无限暂停等待。
+                                deferredCommit = nil
+                                stopReason = "已到图片长度上限（60,000 px 或一亿像素），已自动结束"
+                                Log.write("length cap at \(totalHeight) + \(d)")
+                                finish(); break
                             }
-                            guard appendFrame(image,shift:d,parts:&parts) else {
-                                setStatus("拼接等待 · Esc 保存")
-                                try await Task.sleep(nanoseconds:900_000_000)
-                                continue
+                            let overlay = reference.map { detectBottomOverlay($0, data, height: image.height, shift: d) } ?? 0
+                            // 手动滚动时若单步很小，暂不急着切割推进，等累计到 ≥ 20% 选区高度（上限 120px）或停顿再提交。
+                            let minCommit = automatic ? 1 : min(120, max(24, image.height / 5))
+                            if !automatic && d < minCommit {
+                                if let existing = deferredCommit, d < existing.shift {
+                                    // 用户开始回退，先提交此前最远合法进度。
+                                    flushDeferredCommit()
+                                } else {
+                                    deferredCommit = (image, data, d, overlay, Date())
+                                }
+                            } else {
+                                deferredCommit = nil
+                                guard stitcher.append(image, shift: d, detectedBottomInset: overlay) else {
+                                    setStatus("拼接等待 · Esc 保存")
+                                    try await Task.sleep(nanoseconds:900_000_000)
+                                    continue
+                                }
+                                totalHeight = stitcher.totalHeight; cachedStitchedImage = nil; self.previous = data
+                                Log.write("append d=\(d) overlay=\(overlay) total=\(totalHeight)")
                             }
-                            pixelHistory.append(previous)
-                            if pixelHistory.count > 10 { pixelHistory.removeFirst() }
-                            totalHeight = parts.reduce(0) { $0+$1.height }; self.previous = data
                         } else {
+                            if !automatic { flushDeferredCommit() }
                             unchanged = wasRecovering ? 0 : unchanged+1
                             if automatic && unchanged >= 8 {
-                                stopReason = parts.count > 1 ? "连续滚动后画面不再变化，已自动结束" : "区域未发生滚动，已保存当前画面；请确认选中的是可滚动内容"
+                                stopReason = stitcher.partCount > 1 ? "连续滚动后画面不再变化，已自动结束" : "区域未发生滚动，已保存当前画面；请确认选中的是可滚动内容"
                                 finish(); break
                             }
                         }
                     } else {
-                        parts = [image]; totalHeight = image.height; previous = data
+                        stitcher.start(with: image); totalHeight = stitcher.totalHeight; cachedStitchedImage = nil; previous = data
+                        Log.write("first frame \(image.width)x\(image.height)")
                     }
-                    item.button?.title = ""
                     statusHeader?.title = statusMenuHeader()
                     hudProgress.stringValue = "已截取 \(totalHeight) px · \(automatic ? "自动" : "手动")滚动"
                     setStatus("\(automatic ? "自动" : "手动")滚动 · 已截取 \(totalHeight) 像素高度")
                     if lastThumb == nil || Date().timeIntervalSince(lastThumb!) > 0.6 {
                         lastThumb = Date(); refreshThumbnail()
                     }
+                    if automatic {
+                        // 保证相邻两次自动滚轮事件间隔 >= 300ms，彻底避开 macOS/IDE 滚轮连击加速窗口。
+                        if let last = lastScrollTime {
+                            let elapsed = Date().timeIntervalSince(last)
+                            if elapsed < 0.30 {
+                                try await Task.sleep(nanoseconds: UInt64((0.30 - elapsed) * 1_000_000_000))
+                            }
+                        }
+                        seqBeforeScroll = session.currentFrameSequence()
+                        lastScrollTime = Date()
+                    }
                     scrollDown(fraction:recovery.fraction)
                     // Keep a longer bottom-probe delay so lazy loading is not mistaken for the end.
-                    try await Task.sleep(nanoseconds:automatic ? (unchanged > 0 ? 900_000_000 : 350_000_000) : 1_000_000)
+                    try await Task.sleep(nanoseconds:automatic ? (unchanged > 0 ? 600_000_000 : 220_000_000) : 1_000_000)
                 }
+                flushDeferredCommit()
             } catch is CancellationError {
                 // Always release the capture session, including cancellation during startup.
+                flushDeferredCommit()
             } catch {
+                Log.write("capture error: \((error as NSError).domain)/\((error as NSError).code) \(error.localizedDescription)")
                 stopReason = "截取失败（不会自动重试）：\((error as NSError).domain) / \((error as NSError).code) · \(error.localizedDescription)"; finish()
             }
-            await session.stop()
+            // stopCapture 挂起时不能让 stopping 永久卡住；3 秒超时后强制走清理。
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await session.stop() }
+                group.addTask { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+                await group.next()
+                group.cancelAll()
+            }
             self.filter = nil
-            stopping = false
+            phase = .idle
+            Log.write("capture ended reason=\"\(stopReason)\" parts=\(stitcher.partCount) height=\(totalHeight)")
             task = nil
             distanceSlider?.isEnabled = automatic
             hideHUD()
@@ -266,7 +389,27 @@ extension App {
                 return
             }
             show()
-            if !parts.isEmpty {
+            if hasCapture {
+                // 后台预先合成最终长图，避免 100M 像素级长图阻塞主线程弹出预览。
+                let partsSnapshot = stitcher.allParts()
+                let heightSnapshot = totalHeight
+                if cachedStitchedImage == nil, let first = partsSnapshot.first, heightSnapshot > 0 {
+                    let stitched = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+                        guard let ctx = CGContext(data: nil, width: first.width, height: heightSnapshot, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                        ctx.interpolationQuality = .none
+                        ctx.setShouldAntialias(false)
+                        ctx.setBlendMode(.copy)
+                        var y = heightSnapshot
+                        for part in partsSnapshot {
+                            y -= part.height
+                            ctx.draw(part, in: CGRect(x: 0, y: y, width: part.width, height: part.height))
+                        }
+                        return ctx.makeImage()
+                    }.value
+                    if hasCapture && totalHeight == heightSnapshot {
+                        cachedStitchedImage = stitched
+                    }
+                }
                 showPreview()
             }
         }
