@@ -16,6 +16,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var pendingBytes = 0
     private var buffering = false
     private var lastManualFingerprint: [UInt32]?
+    // 仅在 sampleHandlerQueue 串行访问，避免 60fps 下每帧重复堆分配指纹数组。
+    private var fpScratch = [UInt32](repeating: 0, count: 256)
     var buffersFrames: Bool {
         get { lock.lock(); defer { lock.unlock() }; return buffering }
         set { lock.lock(); buffering = newValue; if !newValue { lastManualFingerprint = nil }; lock.unlock() }
@@ -59,12 +61,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
             lastManualFingerprint = nil
         }
     }
-    /// 直接从 CVPixelBuffer 的选区抽样 16×16 网格（仅 1KB），用于手动模式入队前零拷贝跳过静止帧。
-    private func sampleFingerprint(_ buffer: CVPixelBuffer) -> [UInt32]? {
-        guard !CVPixelBufferIsPlanar(buffer) else { return nil }
-        let width = CVPixelBufferGetWidth(buffer)
-        let height = CVPixelBufferGetHeight(buffer)
-        guard width >= 32, height >= 32 else { return nil }
+    /// 计算 CVPixelBuffer 中的整数像素裁剪区域。
+    private func pixelCropBounds(width: Int, height: Int) -> (minX: Int, minY: Int, width: Int, height: Int)? {
         let cropRect: CGRect
         if let crop = cropInPoints, windowSize.width > 0, windowSize.height > 0 {
             cropRect = capturePixelCrop(crop, window: windowSize, pixels: CGSize(width: width, height: height))
@@ -77,25 +75,83 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let maxY = min(height, Int(cropRect.maxY))
         let cw = maxX - minX
         let ch = maxY - minY
-        guard cw >= 16, ch >= 16 else { return nil }
+        guard cw > 0, ch > 0 else { return nil }
+        return (minX, minY, cw, ch)
+    }
+
+    /// 直接从 CVPixelBuffer 的选区抽样 16×16 网格（仅 1KB），写入复用缓冲，用于手动模式入队前零拷贝跳过静止帧。
+    private func fillFingerprint(_ buffer: CVPixelBuffer, into fp: inout [UInt32]) -> Bool {
+        guard !CVPixelBufferIsPlanar(buffer) else { return false }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        guard width >= 32, height >= 32,
+              let bounds = pixelCropBounds(width: width, height: height),
+              bounds.width >= 16, bounds.height >= 16 else { return false }
+
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return false }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        guard bytesPerRow >= (bounds.minX + bounds.width) * 4 else { return false }
+
+        let grid = 16
+        if fp.count != grid * grid { fp = [UInt32](repeating: 0, count: grid * grid) }
+        fp.withUnsafeMutableBufferPointer { dst in
+            let out = dst.baseAddress!
+            for gy in 0..<grid {
+                let y = bounds.minY + (gy * bounds.height + bounds.height / 2) / grid
+                let rowPtr = base.advanced(by: y * bytesPerRow)
+                let dstRow = out + gy * grid
+                for gx in 0..<grid {
+                    let x = bounds.minX + (gx * bounds.width + bounds.width / 2) / grid
+                    dstRow[gx] = rowPtr.load(fromByteOffset: x * 4, as: UInt32.self)
+                }
+            }
+        }
+        return true
+    }
+
+    /// 直接从 32BGRA CVPixelBuffer 选区按行抽取 96 列 RGBA 采样数据，与 `pixels(_:)` 比特等价，
+    /// 使自动模式稳定检测期间完全跳过 CGImage 分配和 CoreImage/Metal 读回。
+    private func samplePixelsFromBuffer(_ buffer: CVPixelBuffer) -> (data: [UInt8], height: Int)? {
+        guard !CVPixelBufferIsPlanar(buffer),
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        guard let bounds = pixelCropBounds(width: width, height: height) else { return nil }
 
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
-        guard bytesPerRow >= maxX * 4 else { return nil }
+        guard bytesPerRow >= (bounds.minX + bounds.width) * 4 else { return nil }
 
-        let grid = 16
-        var fp = [UInt32](repeating: 0, count: grid * grid)
-        for gy in 0..<grid {
-            let y = minY + (gy * ch + ch / 2) / grid
-            let rowPtr = base.advanced(by: y * bytesPerRow)
-            for gx in 0..<grid {
-                let x = minX + (gx * cw + cw / 2) / grid
-                fp[gy * grid + gx] = rowPtr.load(fromByteOffset: x * 4, as: UInt32.self)
+        let cw = bounds.width
+        let ch = bounds.height
+        var colOffsets = [Int](repeating: 0, count: sampleWidth)
+        for sx in 0..<sampleWidth {
+            let x = bounds.minX + min(cw - 1, (sx * cw + cw / 2) / sampleWidth)
+            colOffsets[sx] = x * 4
+        }
+
+        var data = [UInt8](repeating: 0, count: sampleWidth * ch * 4)
+        let srcBase = base.assumingMemoryBound(to: UInt8.self)
+        data.withUnsafeMutableBytes { dstRaw in
+            let dst32 = dstRaw.bindMemory(to: UInt32.self).baseAddress!
+            colOffsets.withUnsafeBufferPointer { offBuf in
+                let offs = offBuf.baseAddress!
+                for y in 0..<ch {
+                    let srcRow = srcBase + (bounds.minY + y) * bytesPerRow
+                    let dstRow = dst32 + y * sampleWidth
+                    for sx in 0..<sampleWidth {
+                        let px = (srcRow + offs[sx]).withMemoryRebound(to: UInt32.self, capacity: 1) { $0.pointee }
+                        // 小端 BGRA [B,G,R,A] -> RGBA [R,G,B,255]
+                        dstRow[sx] = 0xFF00_0000 | (px & 0x0000_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16)
+                    }
+                }
             }
         }
-        return fp
+        return (data, ch)
     }
 
     private func fingerprintsEqual(_ a: [UInt32], _ b: [UInt32]) -> Bool {
@@ -113,11 +169,64 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         return true
     }
-    /// 直接从 CVPixelBuffer 裁剪并导出 8bpc RGBA CGImage，免去整窗读回和二次 CGContext 拷贝。
+
+    /// 直接从 CVPixelBuffer 裁剪并导出 CGImage：
+    /// 快速路径对 32BGRA 线性缓冲做纯行级 memcpy（绕过 CoreImage/Metal 同步调度，快 10–20×）；
+    /// 非 32BGRA 或 planar 格式自动回退 CoreImage。
     private func materialize(_ buffer: CVPixelBuffer) -> CGImage? {
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
         guard width > 0, height > 0 else { return nil }
+
+        if !CVPixelBufferIsPlanar(buffer),
+           CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+           let bounds = pixelCropBounds(width: width, height: height),
+           CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess {
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            if let srcBase = CVPixelBufferGetBaseAddress(buffer) {
+                let srcBytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+                let dstBytesPerRow = bounds.width * 4
+                let totalBytes = dstBytesPerRow * bounds.height
+                if srcBytesPerRow >= (bounds.minX + bounds.width) * 4 {
+                    let dstBase = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 16)
+                    let srcStart = srcBase.advanced(by: bounds.minY * srcBytesPerRow + bounds.minX * 4)
+                    if srcBytesPerRow == dstBytesPerRow && bounds.minX == 0 {
+                        memcpy(dstBase, srcStart, totalBytes)
+                    } else {
+                        for y in 0..<bounds.height {
+                            memcpy(dstBase.advanced(by: y * dstBytesPerRow),
+                                   srcStart.advanced(by: y * srcBytesPerRow),
+                                   dstBytesPerRow)
+                        }
+                    }
+                    let cs = CVImageBufferGetColorSpace(buffer)?.takeUnretainedValue() ?? colorSpace
+                    let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+                    if let provider = CGDataProvider(dataInfo: nil, data: dstBase, size: totalBytes, releaseData: { _, ptr, _ in
+                        UnsafeMutableRawPointer(mutating: ptr).deallocate()
+                    }) {
+                        if let cgImage = CGImage(
+                            width: bounds.width,
+                            height: bounds.height,
+                            bitsPerComponent: 8,
+                            bitsPerPixel: 32,
+                            bytesPerRow: dstBytesPerRow,
+                            space: cs,
+                            bitmapInfo: bitmapInfo,
+                            provider: provider,
+                            decode: nil,
+                            shouldInterpolate: false,
+                            intent: .defaultIntent
+                        ) {
+                            return cgImage
+                        }
+                        // provider 已接管 dstBase 释放权，此处不再重复释放。
+                    } else {
+                        dstBase.deallocate()
+                    }
+                }
+            }
+        }
+
         let input = CIImage(cvPixelBuffer: buffer)
         let targetRect: CGRect
         if let crop = cropInPoints, windowSize.width > 0, windowSize.height > 0 {
@@ -130,29 +239,37 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         return context.createCGImage(input, from: targetRect, format: .RGBA8, colorSpace: colorSpace)
     }
-    private func snapshotWithSequence() throws -> (image: CGImage, seq: UInt64)? {
-        let bufferToMaterialize: CVPixelBuffer?
-        let seq: UInt64
+
+    private func latestFrameHandle() throws -> (buffer: CVPixelBuffer?, image: CGImage?, seq: UInt64)? {
         lock.lock()
-        if let failure {
-            lock.unlock()
-            throw failure
-        }
-        seq = latestFrameSeq
+        defer { lock.unlock() }
+        if let failure { throw failure }
+        let seq = latestFrameSeq
         if let cached = latestImage, materializedSeq == seq {
-            lock.unlock()
-            return (cached, seq)
+            return (nil, cached, seq)
         }
-        bufferToMaterialize = latestBuffer
-        lock.unlock()
-        guard let buffer = bufferToMaterialize, let image = materialize(buffer) else { return nil }
+        guard let buf = latestBuffer else { return nil }
+        return (buf, nil, seq)
+    }
+
+    private func materializeIfNeeded(buffer: CVPixelBuffer?, image: CGImage?, seq: UInt64) -> CGImage? {
+        if let image { return image }
+        guard let buffer, let created = materialize(buffer) else { return nil }
         lock.lock()
         if latestFrameSeq == seq {
-            latestImage = image
+            latestImage = created
             materializedSeq = seq
         }
         lock.unlock()
-        return (image, seq)
+        return created
+    }
+
+    private func snapshotWithSequence() throws -> (image: CGImage, seq: UInt64)? {
+        guard let handle = try latestFrameHandle(),
+              let image = materializeIfNeeded(buffer: handle.buffer, image: handle.image, seq: handle.seq) else {
+            return nil
+        }
+        return (image, handle.seq)
     }
     func snapshot() throws -> CGImage? {
         try snapshotWithSequence()?.image
@@ -162,40 +279,63 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return latestFrameSeq
     }
     // 命中帧的采样像素一并返回，采集循环不必为位移计算再采一次。
-    // 若传入 afterSequence（滚动前的帧序号），在尚未收到任何新渲染帧前会先多宽限几轮，
+    // 稳定检测期间直接从 CVPixelBuffer 抽 96 列采样，零 CGImage 分配，仅在确认稳定时材质化一次。
+    // 若传入 afterSequence（滚动前的帧序号），在尚未收到任何新渲染帧前会先多宽限几轮（~150ms），
     // 避免目标 App 偶发渲染卡顿被误判成“滚到底了”。
     func stableSnapshot(after afterSequence: UInt64? = nil) async throws -> (image: CGImage, data: [UInt8])? {
         var prior: [UInt8]?
         var priorSeq: UInt64 = 0
         var consecutive = 0
-        for attempt in 0..<20 {
+        // 30ms 细粒度轮询：静止画面 2 轮（~60ms）即放行，比旧 50ms 轮询更快响应停稳，
+        // 同时保持总超时 ~960ms 与首帧渲染宽限 150ms 不变。
+        for attempt in 0..<32 {
             try Task.checkCancellation()
-            if let hit = try snapshotWithSequence() {
-                // 若滚动后尚未收到新帧，前 3 轮（~150ms）继续等待渲染，不急着把旧帧当静止返回。
-                if let after = afterSequence, hit.seq == after, attempt < 3 {
+            if let handle = try latestFrameHandle() {
+                // 若滚动后尚未收到新帧，前 5 轮（~150ms）继续等待渲染，不急着把旧帧当静止返回。
+                if let after = afterSequence, handle.seq == after, attempt < 5 {
                     prior = nil
                     priorSeq = 0
                     consecutive = 0
-                    try await Task.sleep(nanoseconds: 50_000_000)
+                    try await Task.sleep(nanoseconds: 30_000_000)
                     continue
                 }
                 // 若 SCStream 未输出新帧（窗口完全静止无重绘），直接复用上次采样并视作一致。
-                if let existing = prior, hit.seq == priorSeq {
+                if let existing = prior, handle.seq == priorSeq {
                     consecutive += 1
-                    if consecutive >= 2 { return (hit.image, existing) }
-                } else {
-                    let data = pixels(hit.image)
-                    if let existing = prior, framesAgree(existing, data, height: hit.image.height) {
-                        consecutive += 1
-                    } else {
-                        consecutive = 0
+                    if consecutive >= 2 {
+                        if let img = materializeIfNeeded(buffer: handle.buffer, image: handle.image, seq: handle.seq) {
+                            return (img, existing)
+                        }
                     }
-                    if consecutive >= 2 { return (hit.image, data) }
-                    prior = data
-                    priorSeq = hit.seq
+                } else {
+                    let sampled: (data: [UInt8], height: Int)?
+                    var resolvedImage = handle.image
+                    if let buf = handle.buffer, resolvedImage == nil,
+                       let direct = samplePixelsFromBuffer(buf) {
+                        sampled = direct
+                    } else if let img = materializeIfNeeded(buffer: handle.buffer, image: resolvedImage, seq: handle.seq) {
+                        resolvedImage = img
+                        sampled = (pixels(img), img.height)
+                    } else {
+                        sampled = nil
+                    }
+                    if let sampled {
+                        if let existing = prior, framesAgree(existing, sampled.data, height: sampled.height) {
+                            consecutive += 1
+                        } else {
+                            consecutive = 0
+                        }
+                        if consecutive >= 2 {
+                            if let img = materializeIfNeeded(buffer: handle.buffer, image: resolvedImage, seq: handle.seq) {
+                                return (img, sampled.data)
+                            }
+                        }
+                        prior = sampled.data
+                        priorSeq = handle.seq
+                    }
                 }
             }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 30_000_000)
         }
         return nil
     }
@@ -219,11 +359,11 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         lock.unlock()
 
-        // 手动模式：先抽样 16×16 指纹跳过静止帧，避免用户停顿/慢滚时 60fps 持续 GPU→CPU 读回占满队列。
-        let fp = sampleFingerprint(buffer)
-        if let fp {
+        // 手动模式：先抽样 16×16 指纹跳过静止帧，避免用户停顿/慢滚时 60fps 持续读回占满队列。
+        let hasFP = fillFingerprint(buffer, into: &fpScratch)
+        if hasFP {
             lock.lock()
-            let isDuplicate = lastManualFingerprint.map { fingerprintsEqual($0, fp) } ?? false
+            let isDuplicate = lastManualFingerprint.map { fingerprintsEqual($0, fpScratch) } ?? false
             if isDuplicate {
                 lock.unlock()
                 return
@@ -239,11 +379,16 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         materializedSeq = latestFrameSeq
         latestBuffer = nil
         if buffering {
-            lastManualFingerprint = fp
+            if hasFP {
+                lastManualFingerprint = fpScratch
+            } else {
+                lastManualFingerprint = nil
+            }
             let cost = image.bytesPerRow * image.height
-            // 缓存超限会丢帧；消费方仍须验证重叠，不能盲目追加。
-            while !pending.isEmpty && (pendingBytes + cost > 256_000_000 || pending.count >= 64) {
-                let removed = pending.removeFirst()
+            // 缓存超限时优先抽稀队列中间帧（保住队头衔接帧，防止 120fps 猛划时丢掉最早的重叠帧导致断链）。
+            while !pending.isEmpty && (pendingBytes + cost > 384_000_000 || pending.count >= 64) {
+                let dropIndex = pending.count >= 3 ? 1 : 0
+                let removed = pending.remove(at: dropIndex)
                 pendingBytes -= removed.bytesPerRow * removed.height
             }
             pending.append(image); pendingBytes += cost

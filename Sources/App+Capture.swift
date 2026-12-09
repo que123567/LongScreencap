@@ -243,18 +243,18 @@ extension App {
         task = Task {
             // 手动模式下暂存小步长候选帧，累计达到最小提交步长或停顿/结束时再一次性提交，
             // 避免 60fps 下产生数百个极薄碎片。
-            var deferredCommit: (image: CGImage, data: [UInt8], shift: Int, overlay: Int, at: Date)?
+            var deferredCommit: (image: CGImage, data: [UInt8], shift: Int, overlay: Int, topOverlay: Int, at: Date)?
             @MainActor func flushDeferredCommit() {
                 guard let pending = deferredCommit else { return }
                 deferredCommit = nil
                 guard trySealSegmentIfNeeded(nextShift: pending.shift, width: pending.image.width) else {
                     return
                 }
-                if stitcher.append(pending.image, shift: pending.shift, detectedBottomInset: pending.overlay) {
+                if stitcher.append(pending.image, shift: pending.shift, detectedBottomInset: pending.overlay, detectedTopInset: pending.topOverlay) {
                     totalHeight = stitcher.totalHeight
                     cachedStitchedImage = nil
                     self.previous = pending.data
-                    Log.write("append(deferred) d=\(pending.shift) overlay=\(pending.overlay) total=\(totalHeight)")
+                    Log.write("append(deferred) d=\(pending.shift) top=\(pending.topOverlay) overlay=\(pending.overlay) total=\(totalHeight)")
                 }
             }
             do {
@@ -268,6 +268,13 @@ extension App {
                 // 避免 1.3x–1.6x 滚轮放大或底部固定栏导致第一脚就滚穿重叠区。
                 var lastSentFraction: Double?
                 var calibratedGain = false
+                var measuredGain = 1.0
+                var stableSteps = 0
+                var accelLocked = false
+                // 双向自适应自动滚动节奏：默认 180ms 间隔 + 80ms 滚后等待；偶发回退临时退回 300ms，
+                // 连续稳定 4 步自动恢复高速并温和回升步长；仅在实测滚轮加速过冲时锁定 300ms。
+                var minAutoScrollInterval: TimeInterval = 0.18
+                var postScrollWaitNs: UInt64 = 80_000_000
                 var seqBeforeScroll: UInt64?
                 var lastScrollTime: Date?
                 var isPaused = false
@@ -330,19 +337,46 @@ extension App {
                     unstable = 0
                     try Task.checkCancellation()
                     let reference = previous
-                    // detached 闭包读不了 MainActor 状态，反向探测开关先取成值。
+                    // detached 闭包读不了 MainActor 状态，反向探测开关先取成值；
+                    // 位移匹配、周期尾剥离与顶/底部浮层检测全部在后台线程一次性完成，避免阻塞主线程。
                     let wantReverse = !sessionAutomatic
-                    let (data, matched, reverse) = await Task.detached(priority: .userInitiated) {
+                    let (data, matched, reverse, peeledShift, peelSteps, detectedOverlay, detectedTopOverlay) = await Task.detached(priority: .userInitiated) {
                         let data = sampledData ?? pixels(image)
-                        guard let reference else { return (data, nil as Int?, nil as Int?) }
+                        guard let reference else {
+                            return (data, nil as Int?, nil as Int?, nil as Int?, [(Int, Int)](), 0, 0)
+                        }
                         let pair = displacementPair(reference, data, height: image.height, wantReverse: wantReverse)
-                        return (data, pair.forward, pair.reverse)
+                        var effective = pair.forward
+                        var steps: [(Int, Int)] = []
+                        let hasReverseConflict = (pair.reverse ?? 0) > 0
+                        if !hasReverseConflict, let m = effective, m >= 12 {
+                            var d = m, peels = 0
+                            while peels < 3 {
+                                let delta = repeatedTailLength(data, reference, height: image.height, shift: d)
+                                if delta == 0 { break }
+                                steps.append((delta, d))
+                                d -= delta
+                                peels += 1
+                                if d < 1 { break }
+                            }
+                            effective = d >= 1 ? d : nil
+                        }
+                        let overlay: Int
+                        let topOverlay: Int
+                        if !hasReverseConflict, let d = effective, d > 0 {
+                            overlay = detectBottomOverlay(reference, data, height: image.height, shift: d)
+                            topOverlay = detectTopOverlay(reference, data, height: image.height, shift: d)
+                        } else {
+                            overlay = 0
+                            topOverlay = 0
+                        }
+                        return (data, pair.forward, pair.reverse, effective, steps, overlay, topOverlay)
                     }.value
                     try Task.checkCancellation()
                     if previous != nil {
                         // 正反向同时匹配说明内容近似周期重复，追加有重复风险：
                         // 手动模式暂停并说明；自动模式按匹配失败走既有恢复。
-                        var effective = matched
+                        var effective = peeledShift
                         if let r = reverse, r > 0 {
                             if matched == nil && !sessionAutomatic {
                                 failures = 0
@@ -363,20 +397,8 @@ extension App {
                                 }
                             }
                         }
-                        // 双向消歧漏网的情形：反向匹配被歧义守卫拒绝、正向却多走了一个周期，
-                        // 把锚点末尾已拼接的内容又选中一次。逐段剥掉重复周期；
-                        // 剥光说明该匹配完全不可信，按失败处理，不会追加。
-                        if let m = effective, m >= 12, let reference {
-                            var d = m, peels = 0
-                            while peels < 3 {
-                                let delta = repeatedTailLength(data, reference, height: image.height, shift: d)
-                                if delta == 0 { break }
-                                Log.write("peeled repeated period \(delta): shift \(d) -> \(d-delta) at height=\(totalHeight)")
-                                d -= delta
-                                peels += 1
-                                if d < 1 { break }
-                            }
-                            effective = d >= 1 ? d : nil
+                        for (delta, beforeD) in peelSteps {
+                            Log.write("peeled repeated period \(delta): shift \(beforeD) -> \(beforeD - delta) at height=\(totalHeight)")
                         }
                         guard let d = effective else {
                             failures += 1
@@ -386,6 +408,10 @@ extension App {
                             }
                             setStatus("等待画面稳定 · Esc 停止")
                             if sessionAutomatic && failures >= 2, let fraction = recovery.backtrackFraction() {
+                                // 偶发回退临时退回保守节奏，连续稳定 4 步后可自动恢复。
+                                stableSteps = 0
+                                minAutoScrollInterval = 0.30
+                                postScrollWaitNs = 160_000_000
                                 setStatus("自动回退重试 · Esc 停止")
                                 // 第 2/3 次回退适度加大步幅，防止高倍率 App 滚穿 >110% 时 14% 小步拉不回重叠区。
                                 let backStep = recovery.attempts == 1 ? fraction : min(0.35, fraction * 2.0)
@@ -420,25 +446,52 @@ extension App {
                                 Log.write("max segment cap at segments=\(activeSegmentCount) height=\(overallTotalHeight) + \(d)")
                                 finish(); break
                             }
-                            let overlay = reference.map { detectBottomOverlay($0, data, height: image.height, shift: d) } ?? 0
-                            // 自适应滚轮倍率校准：根据实测位移占比和底部固定栏高度动态收紧步长，防止滚穿重叠区。
+                            let overlay = detectedOverlay
+                            let topOverlay = detectedTopOverlay
+                            // 双向自适应滚轮校准：仅用干净正向步测倍率，过冲则收紧并锁 300ms，连续稳定则恢复高速并温和回升步长。
                             if sessionAutomatic, let sent = lastSentFraction, sent > 0.05 {
-                                let actualRatio = Double(d) / Double(image.height)
-                                let usableRatio = Double(max(120, image.height - max(overlay, min(image.height / 4, 160)))) / Double(image.height)
-                                let safeCeiling = min(0.75, max(0.35, usableRatio - 0.12))
-                                if !calibratedGain {
-                                    calibratedGain = true
-                                    let gain = max(0.5, actualRatio / sent)
-                                    let desired = min(scrollFraction, safeCeiling)
-                                    let adjusted = min(scrollFraction, max(0.20, desired / gain))
-                                    if adjusted < recovery.fraction {
+                                if wasRecovering {
+                                    stableSteps = 0
+                                } else {
+                                    let actualRatio = Double(d) / Double(image.height)
+                                    let effectiveTop = max(stitcher.topInset, topOverlay)
+                                    let effectiveBottom = max(stitcher.bottomInset, max(overlay, min(image.height / 4, 160)))
+                                    let usableRatio = Double(max(120, image.height - effectiveTop - effectiveBottom)) / Double(image.height)
+                                    let safeCeiling = min(0.75, max(0.35, usableRatio - 0.12))
+                                    if !calibratedGain {
+                                        calibratedGain = true
+                                        measuredGain = max(0.5, actualRatio / sent)
+                                        let desired = min(scrollFraction, safeCeiling * 0.88)
+                                        let adjusted = min(scrollFraction, max(0.20, desired / measuredGain))
                                         recovery.fraction = adjusted
-                                        Log.write(String(format: "calibrated scroll gain=%.2f actual=%.2f -> fraction=%.2f", gain, actualRatio, adjusted))
+                                        Log.write(String(format: "calibrated scroll gain=%.2f actual=%.2f -> fraction=%.2f", measuredGain, actualRatio, adjusted))
+                                    } else if actualRatio > safeCeiling {
+                                        // 实测位移超出安全上限，说明触发了滚轮加速，锁定 300ms 间隔并收紧步长。
+                                        stableSteps = 0
+                                        accelLocked = true
+                                        minAutoScrollInterval = 0.30
+                                        postScrollWaitNs = 140_000_000
+                                        measuredGain = max(measuredGain, actualRatio / sent)
+                                        let tighten = max(0.20, recovery.fraction * (safeCeiling * 0.88 / actualRatio))
+                                        recovery.fraction = tighten
+                                        Log.write(String(format: "tightened scroll actual=%.2f > safe=%.2f -> fraction=%.2f (locked 300ms)", actualRatio, safeCeiling, tighten))
+                                    } else {
+                                        stableSteps += 1
+                                        if stableSteps >= 4 {
+                                            if !accelLocked && minAutoScrollInterval > 0.18 {
+                                                minAutoScrollInterval = 0.18
+                                                postScrollWaitNs = 80_000_000
+                                                Log.write("auto pace restored: interval=0.18s wait=80ms")
+                                            }
+                                            let targetFrac = min(scrollFraction, max(0.20, (safeCeiling * 0.85) / measuredGain))
+                                            if actualRatio < safeCeiling * 0.72 && recovery.fraction + 0.02 < targetFrac {
+                                                let nextFrac = min(targetFrac, recovery.fraction * 1.18)
+                                                recovery.fraction = nextFrac
+                                                Log.write(String(format: "ramped scroll fraction -> %.2f (actual=%.2f safe=%.2f)", nextFrac, actualRatio, safeCeiling))
+                                            }
+                                            stableSteps = 0
+                                        }
                                     }
-                                } else if actualRatio > safeCeiling {
-                                    let tighten = max(0.20, recovery.fraction * (safeCeiling * 0.9 / actualRatio))
-                                    recovery.fraction = tighten
-                                    Log.write(String(format: "tightened scroll actual=%.2f > safe=%.2f -> fraction=%.2f", actualRatio, safeCeiling, tighten))
                                 }
                             }
                             // 手动滚动时若单步很小，暂不急着切割推进，等累计到 ≥ 20% 选区高度（上限 120px）或停顿再提交。
@@ -448,22 +501,23 @@ extension App {
                                     // 用户开始回退，先提交此前最远合法进度。
                                     flushDeferredCommit()
                                 } else {
-                                    deferredCommit = (image, data, d, overlay, Date())
+                                    deferredCommit = (image, data, d, overlay, topOverlay, Date())
                                 }
                             } else {
                                 deferredCommit = nil
-                                guard stitcher.append(image, shift: d, detectedBottomInset: overlay) else {
+                                guard stitcher.append(image, shift: d, detectedBottomInset: overlay, detectedTopInset: topOverlay) else {
                                     setStatus("拼接等待 · Esc 保存")
                                     try await Task.sleep(nanoseconds: 900_000_000)
                                     continue
                                 }
                                 totalHeight = stitcher.totalHeight; cachedStitchedImage = nil; self.previous = data
-                                Log.write("append d=\(d) overlay=\(overlay) total=\(totalHeight)")
+                                Log.write("append d=\(d) top=\(topOverlay) overlay=\(overlay) total=\(totalHeight)")
                             }
                         } else {
                             if !sessionAutomatic { flushDeferredCommit() }
                             unchanged = wasRecovering ? 0 : unchanged + 1
-                            if sessionAutomatic && unchanged >= 8 {
+                            let bottomLimit = stitcher.partCount > 1 ? 5 : 6
+                            if sessionAutomatic && unchanged >= bottomLimit {
                                 stopReason = stitcher.partCount > 1 ? "已滚到底部，自动结束" : "区域未发生滚动，请确认选中的是可滚动内容"
                                 finish(); break
                             }
@@ -479,21 +533,29 @@ extension App {
                         lastThumb = Date(); refreshThumbnail()
                     }
                     if sessionAutomatic {
-                        // 保证相邻两次自动滚轮事件间隔 >= 300ms，彻底避开 macOS/IDE 滚轮连击加速窗口。
+                        // 自适应滚轮最小间隔（默认 180ms，检测到加速或回退后自动放宽至 300ms）。
                         if let last = lastScrollTime {
                             let elapsed = Date().timeIntervalSince(last)
-                            if elapsed < 0.30 {
-                                try await Task.sleep(nanoseconds: UInt64((0.30 - elapsed) * 1_000_000_000))
+                            if elapsed < minAutoScrollInterval {
+                                try await Task.sleep(nanoseconds: UInt64((minAutoScrollInterval - elapsed) * 1_000_000_000))
                             }
                         }
                         seqBeforeScroll = session.currentFrameSequence()
                         lastScrollTime = Date()
                     }
-                    let stepToSend = (!calibratedGain && recovery.fraction > 0.60) ? 0.60 : recovery.fraction
+                    // 首步用 ≤45% 试探，避免高倍率 App 第一脚就滚穿触发 2 秒回退；校准后立刻放大到安全上限。
+                    let stepToSend = (!calibratedGain && recovery.fraction > 0.45) ? 0.45 : recovery.fraction
                     if sessionAutomatic { lastSentFraction = stepToSend }
                     scrollDown(fraction: stepToSend)
-                    // Keep a longer bottom-probe delay so lazy loading is not mistaken for the end.
-                    try await Task.sleep(nanoseconds: sessionAutomatic ? (unchanged > 0 ? 600_000_000 : 220_000_000) : 1_000_000)
+                    // 探底采用阶梯退避（180→280→400→500ms），既能接住网页懒加载，又把到底收尾从 ~5.6s 缩至 ~2.1s。
+                    let autoDelayNs: UInt64
+                    if unchanged > 0 {
+                        let ladder: [UInt64] = [180_000_000, 280_000_000, 400_000_000, 500_000_000]
+                        autoDelayNs = ladder[min(unchanged - 1, ladder.count - 1)]
+                    } else {
+                        autoDelayNs = postScrollWaitNs
+                    }
+                    try await Task.sleep(nanoseconds: sessionAutomatic ? autoDelayNs : 1_000_000)
                 }
                 flushDeferredCommit()
             } catch is CancellationError {

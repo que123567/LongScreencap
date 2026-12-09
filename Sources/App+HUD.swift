@@ -7,8 +7,81 @@ final class HUDWindow: NSPanel {
     override var canBecomeKey: Bool { false }
 }
 
-// 防止长图缩略图后台渲染堆积。
+// 防止长图缩略图后台渲染堆积，并缓存已提交片段的 250px 宽轻量缩略条带，避免 O(N²) 反复重缩原图。
 private var hudThumbRendering = false
+
+private final class HUDThumbCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sourceWidth: Int = 0
+    private var thumbWidth: Int = 0
+    private var firstPartID: ObjectIdentifier?
+    private var strips: [(image: CGImage, origHeight: Int)] = []
+
+    func reset() {
+        lock.lock()
+        sourceWidth = 0
+        thumbWidth = 0
+        firstPartID = nil
+        strips.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    /// 持锁更新增量条带缓存并返回当前条带快照，避免与 hideHUD() 的 reset() 产生竞态。
+    func syncAndSnapshot(committed: [CGImage], sourceWidth: Int, thumbWidth: Int) -> [(image: CGImage, origHeight: Int)] {
+        let firstID = committed.first.map(ObjectIdentifier.init)
+        lock.lock()
+        if self.sourceWidth != sourceWidth ||
+            self.thumbWidth != thumbWidth ||
+            self.firstPartID != firstID ||
+            committed.count < self.strips.count {
+            self.sourceWidth = sourceWidth
+            self.thumbWidth = thumbWidth
+            self.firstPartID = firstID
+            self.strips.removeAll(keepingCapacity: false)
+        }
+        let existingCount = self.strips.count
+        let existingStrips = self.strips
+        lock.unlock()
+
+        guard committed.count > existingCount else { return existingStrips }
+
+        // 仅对新增片段在锁外缩放，避免持锁阻塞主线程 reset()。
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let stripRatio = Double(thumbWidth) / Double(sourceWidth)
+        var newlyRendered: [(image: CGImage, origHeight: Int)] = []
+        newlyRendered.reserveCapacity(committed.count - existingCount)
+        for i in existingCount..<committed.count {
+            let part = committed[i]
+            let sh = max(1, Int((Double(part.height) * stripRatio).rounded()))
+            if let sctx = CGContext(data: nil, width: thumbWidth, height: sh, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                sctx.interpolationQuality = .none
+                sctx.setShouldAntialias(false)
+                sctx.setBlendMode(.copy)
+                sctx.draw(part, in: CGRect(x: 0, y: 0, width: thumbWidth, height: sh))
+                if let small = sctx.makeImage() {
+                    newlyRendered.append((small, part.height))
+                    continue
+                }
+            }
+            newlyRendered.append((part, part.height))
+        }
+
+        lock.lock()
+        if self.sourceWidth == sourceWidth &&
+            self.thumbWidth == thumbWidth &&
+            self.firstPartID == firstID &&
+            self.strips.count == existingCount {
+            self.strips.append(contentsOf: newlyRendered)
+            let result = self.strips
+            lock.unlock()
+            return result
+        }
+        lock.unlock()
+        return existingStrips + newlyRendered
+    }
+}
+
+private let hudThumbCache = HUDThumbCache()
 
 extension App {
     /// HUD 高度上限：所在屏幕高度的三分之二。
@@ -193,9 +266,10 @@ extension App {
         buttons.setContentHuggingPriority(.defaultHigh, for: .vertical)
         buttons.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        let stopBtn = NSButton(title: "停止并预览", target: self, action: #selector(finish))
+        let stopBtn = NSButton(title: "停止并预览 (Esc)", target: self, action: #selector(finish))
         stopBtn.bezelStyle = .rounded
         stopBtn.bezelColor = .controlAccentColor
+        stopBtn.toolTip = "停止截取并弹出预览（快捷键：Esc 或 ⌘⇧X）"
         stopBtn.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let manualBtn = NSButton(title: "转手动", target: self, action: #selector(switchToManualDuringCapture))
@@ -226,32 +300,57 @@ extension App {
         hudStatus = nil; hudProgress = nil; hudThumb = nil; hudPlaceholder = nil
         hudButtons = nil; hudThumbHeight = nil
         hudDot = nil; hudModeBadge = nil; hudManualButton = nil
+        hudThumbCache.reset()
     }
 
     /// 相邻片段共用整数像素边界，避免缩放取整产生横线或缝隙。
-    // Cheap downscaled composite of everything captured so far (rendered off-main-thread).
+    /// 已提交片段仅首次缩放为 250px 宽轻量条带并缓存，后续只缩新增片段与尾帧，消除超长截图时的 O(N²) 重绘。
     func refreshThumbnail() {
         guard !hudThumbRendering, hud != nil else { return }
-        let allParts = stitcher.allParts()
+        let committed = stitcher.committedParts
+        let tailStrip: CGImage?
+        if let tail = stitcher.tailImage {
+            if stitcher.tailCommittedY <= 0 {
+                tailStrip = tail
+            } else {
+                let rem = tail.height - stitcher.tailCommittedY
+                tailStrip = rem > 0 ? tail.cropping(to: CGRect(x: 0, y: stitcher.tailCommittedY, width: tail.width, height: rem)) : nil
+            }
+        } else {
+            tailStrip = nil
+        }
         let capturedHeight = totalHeight
-        guard let first = allParts.first, capturedHeight > 0 else { return }
+        guard let first = committed.first ?? tailStrip, capturedHeight > 0 else { return }
         let maxHeight = hudMaxHeight, chrome = hudChromeHeight()
         let maxThumb = max(60.0, maxHeight - chrome - 8)
         let scale = min(1.0, 250.0 / Double(first.width), Double(maxThumb) / Double(capturedHeight))
         let w = max(1, Int(Double(first.width) * scale)), h = max(1, Int(Double(capturedHeight) * scale))
+        let stripW = min(250, first.width)
         hudThumbRendering = true
         Task { @MainActor [weak self] in
             let thumb = await Task.detached(priority: .utility) { () -> CGImage? in
-                guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                let strips = hudThumbCache.syncAndSnapshot(committed: committed, sourceWidth: first.width, thumbWidth: stripW)
+                let cs = CGColorSpaceCreateDeviceRGB()
+                guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
                 ctx.interpolationQuality = .none
                 ctx.setShouldAntialias(false)
                 ctx.setBlendMode(.copy)
                 var consumed = 0
-                for part in allParts {
+                for item in strips {
                     let top = (Double(h) * Double(consumed) / Double(capturedHeight)).rounded()
-                    consumed += part.height
+                    consumed += item.origHeight
                     let bottom = (Double(h) * Double(consumed) / Double(capturedHeight)).rounded()
-                    ctx.draw(part, in: CGRect(x: 0, y: Double(h) - bottom, width: Double(w), height: bottom - top))
+                    if bottom > top {
+                        ctx.draw(item.image, in: CGRect(x: 0, y: Double(h) - bottom, width: Double(w), height: bottom - top))
+                    }
+                }
+                if let tail = tailStrip {
+                    let top = (Double(h) * Double(consumed) / Double(capturedHeight)).rounded()
+                    consumed += tail.height
+                    let bottom = (Double(h) * Double(consumed) / Double(capturedHeight)).rounded()
+                    if bottom > top {
+                        ctx.draw(tail, in: CGRect(x: 0, y: Double(h) - bottom, width: Double(w), height: bottom - top))
+                    }
                 }
                 return ctx.makeImage()
             }.value

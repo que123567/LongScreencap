@@ -11,13 +11,17 @@ func pixels(_ image: CGImage) -> [UInt8] {
     var data = [UInt8](repeating: 0, count: sampleWidth * height * 4)
     guard height > 0, width > 0 else { return data }
 
-    // 快速路径：8bpc 32bpp RGBA/RGBX 直接按行等距指针采样 96 列（只读 O(sampleWidth * H) 字节，
+    // 快速路径：8bpc 32bpp RGBA/RGBX 或小端 BGRA/BGRX 直接按行等距指针采样 96 列（只读 O(sampleWidth * H) 字节，
     // 不做整行 2400px 的缩放卷积），保持行间独立性，采样耗时从 ~4ms 降至 ~0.05ms。
     let alpha = image.alphaInfo
+    let byteOrder = image.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue
     let isRGBA = image.bitsPerComponent == 8 && image.bitsPerPixel == 32 &&
         (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast) &&
-        (image.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue) == 0
-    if isRGBA, let cfData = image.dataProvider?.data, let srcBase = CFDataGetBytePtr(cfData) {
+        byteOrder == 0
+    let isBGRA = image.bitsPerComponent == 8 && image.bitsPerPixel == 32 &&
+        (alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst) &&
+        byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
+    if (isRGBA || isBGRA), let cfData = image.dataProvider?.data, let srcBase = CFDataGetBytePtr(cfData) {
         let bytesPerRow = image.bytesPerRow
         let needed = (height - 1) * bytesPerRow + width * 4
         if CFDataGetLength(cfData) >= needed {
@@ -31,11 +35,23 @@ func pixels(_ image: CGImage) -> [UInt8] {
                 let dst32 = dstRaw.bindMemory(to: UInt32.self).baseAddress!
                 colOffsets.withUnsafeBufferPointer { offBuf in
                     let offs = offBuf.baseAddress!
-                    for y in 0..<height {
-                        let srcRow = srcBase + y * bytesPerRow
-                        let dstRow = dst32 + y * sampleWidth
-                        for sx in 0..<sampleWidth {
-                            dstRow[sx] = (srcRow + offs[sx]).withMemoryRebound(to: UInt32.self, capacity: 1) { $0.pointee }
+                    if isRGBA {
+                        for y in 0..<height {
+                            let srcRow = srcBase + y * bytesPerRow
+                            let dstRow = dst32 + y * sampleWidth
+                            for sx in 0..<sampleWidth {
+                                dstRow[sx] = (srcRow + offs[sx]).withMemoryRebound(to: UInt32.self, capacity: 1) { $0.pointee }
+                            }
+                        }
+                    } else {
+                        for y in 0..<height {
+                            let srcRow = srcBase + y * bytesPerRow
+                            let dstRow = dst32 + y * sampleWidth
+                            for sx in 0..<sampleWidth {
+                                let px = (srcRow + offs[sx]).withMemoryRebound(to: UInt32.self, capacity: 1) { $0.pointee }
+                                // 小端 BGRA [B,G,R,A] -> RGBA [R,G,B,255]
+                                dstRow[sx] = 0xFF00_0000 | (px & 0x0000_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16)
+                            }
                         }
                     }
                 }
@@ -591,11 +607,26 @@ func repeatedTailLength(_ data: [UInt8], _ reference: [UInt8], height: Int, shif
     }
 }
 func framesAgree(_ a: [UInt8], _ b: [UInt8], height: Int) -> Bool {
-    guard a.count == b.count, a.count == height*sampleWidth*4 else { return false }
-    let rows = stride(from:0,to:height,by:max(1,height/80))
-    let errors = rows.map { rowError(a,$0,b,$0) }.sorted()
-    let count = max(1,errors.count*9/10)
-    return errors.prefix(count).reduce(0,+) / Double(count) < 1.0
+    guard a.count == b.count, a.count == height * sampleWidth * 4, height > 0 else { return false }
+    let step = max(1, height / 80)
+    var errors: [Double] = []
+    errors.reserveCapacity((height + step - 1) / step)
+    a.withUnsafeBufferPointer { ab in
+        b.withUnsafeBufferPointer { bb in
+            let ap = ab.baseAddress!
+            let bp = bb.baseAddress!
+            var r = 0
+            while r < height {
+                errors.append(rowErrorPtr(ap, r, bp, r))
+                r += step
+            }
+        }
+    }
+    errors.sort()
+    let count = max(1, errors.count * 9 / 10)
+    var sum = 0.0
+    for i in 0..<count { sum += errors[i] }
+    return sum / Double(count) < 1.0
 }
 /// 有限次回退，恢复后临时降低步长；不改写用户保存的距离。
 struct ScrollRecovery {
@@ -620,64 +651,139 @@ func appendFrame(_ image: CGImage, shift: Int, parts: inout [CGImage]) -> Bool {
     return true
 }
 
-/// 检测视口底部固定悬浮元素（如“回到底部”圆钮、底部渐变/浮层栏）占据的高度（像素行）。
-/// 判定充要条件：某像素在屏幕原地不动（old[y,x] ≈ new[y,x]），同时不随正文向上滚动（old[y,x] ≠ new[y-shift,x]）。
-/// 纯色背景两项差值都为 0，正常正文第二项差值为 0，因此不会误伤空白或正文。
+/// 检测视口底部固定悬浮元素（如“回到底部”圆钮、底部输入框/浮层栏）占据的高度（像素行）。
+/// 从视口底边向上扫描：
+/// - 固定栏特征：像素原地不动（old[y,x] ≈ new[y,x]）且不随正文向上滚动（old[y,x] ≠ new[y-shift,x]）；
+/// - 滚动正文特征：像素原地有变化（old[y,x] ≠ new[y,x]）且随正文精确上移（old[y,x] ≈ new[y-shift,x]）。
+/// 一旦向上遇到连续 6 行滚动正文即立刻停止扫描，绝不跨过正文把表格竖线等误报为底部栏。
 func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int) -> Int {
     guard shift > 0, shift < height, height > 48,
           old.count == new.count, old.count == height * sampleWidth * 4 else { return 0 }
-    let maxScan = min(height / 3, height - shift)
+    let maxScan = min(height / 4, min(320, height - shift))
     guard maxScan >= 8 else { return 0 }
-    let startY = height - maxScan
+    let minY = height - maxScan
     let rowStride = sampleWidth * 4
-    var topMostRunStart: Int?
-    var runLength = 0
+    var topMostOverlayRow: Int?
+    var overlayRun = 0
+    var scrollBodyRun = 0
     old.withUnsafeBufferPointer { oldBuf in
         new.withUnsafeBufferPointer { newBuf in
             guard let o = oldBuf.baseAddress, let n = newBuf.baseAddress else { return }
-            for y in startY..<height {
+            var y = height - 1
+            while y >= minY {
                 let rowOff = y * rowStride
                 let movedOff = (y - shift) * rowStride
-                var hits = 0
+                var overlayHits = 0
+                var scrollHits = 0
                 for x in 4..<(sampleWidth - 4) {
                     let p = rowOff + x * 4
                     let mp = movedOff + x * 4
-                    let drStatic = abs(Int(o[p]) - Int(n[p]))
-                    let dgStatic = abs(Int(o[p+1]) - Int(n[p+1]))
-                    let dbStatic = abs(Int(o[p+2]) - Int(n[p+2]))
-                    if max(drStatic, max(dgStatic, dbStatic)) <= 6 {
-                        let drMoved = abs(Int(o[p]) - Int(n[mp]))
-                        let dgMoved = abs(Int(o[p+1]) - Int(n[mp+1]))
-                        let dbMoved = abs(Int(o[p+2]) - Int(n[mp+2]))
-                        if max(drMoved, max(dgMoved, dbMoved)) >= 24 {
-                            hits += 1
-                            if hits >= 2 { break }
-                        }
+                    let staticDiff = max(abs(Int(o[p]) - Int(n[p])),
+                                         max(abs(Int(o[p + 1]) - Int(n[p + 1])), abs(Int(o[p + 2]) - Int(n[p + 2]))))
+                    let movedDiff = max(abs(Int(o[p]) - Int(n[mp])),
+                                        max(abs(Int(o[p + 1]) - Int(n[mp + 1])), abs(Int(o[p + 2]) - Int(n[mp + 2]))))
+                    if staticDiff <= 6 && movedDiff >= 24 {
+                        overlayHits += 1
+                    } else if staticDiff >= 20 && movedDiff <= 8 {
+                        scrollHits += 1
                     }
                 }
-                if hits >= 2 {
-                    runLength += 1
-                    if runLength == 3 && topMostRunStart == nil {
-                        topMostRunStart = y - 2
+                if overlayHits >= 2 {
+                    overlayRun += 1
+                    scrollBodyRun = 0
+                    if overlayRun >= 3 {
+                        topMostOverlayRow = y
                     }
                 } else {
-                    runLength = 0
+                    overlayRun = 0
+                    if scrollHits >= 4 {
+                        scrollBodyRun += 1
+                        // 已扫到固定栏后遇到连续 6 行滚动正文即停止；
+                        // 若尚未扫到固定栏，保留距底边 80px 的悬浮按钮边距窗口，超出后再遇连续正文即停。
+                        let pastFloatingMargin = (height - 1 - y) > 80
+                        if scrollBodyRun >= 6 && (topMostOverlayRow != nil || pastFloatingMargin) {
+                            break
+                        }
+                    } else {
+                        scrollBodyRun = 0
+                    }
+                }
+                y -= 1
+            }
+        }
+    }
+    guard let top = topMostOverlayRow else { return 0 }
+    // 向上留 8 行余量覆盖按钮/输入框柔和投影。
+    return min(maxScan, height - top + 8)
+}
+
+/// 检测视口顶部固定栏（如标题栏、导航栏、标签栏）占据的高度（像素行）。
+/// 从视口顶边向下扫描，一旦遇到连续 6 行随滚动移动的正文行即立刻停止，绝不跨过正文误报表格竖线。
+func detectTopOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int) -> Int {
+    guard shift > 0, shift < height, height > 48,
+          old.count == new.count, old.count == height * sampleWidth * 4 else { return 0 }
+    let maxScan = min(height / 5, min(240, height - shift))
+    guard maxScan >= 8 else { return 0 }
+    let rowStride = sampleWidth * 4
+    var bottomMostOverlayRow: Int?
+    var overlayRun = 0
+    var scrollBodyRun = 0
+    old.withUnsafeBufferPointer { oldBuf in
+        new.withUnsafeBufferPointer { newBuf in
+            guard let o = oldBuf.baseAddress, let n = newBuf.baseAddress else { return }
+            for y in 0..<maxScan {
+                let rowOff = y * rowStride
+                let movedOff = (y + shift) * rowStride
+                var overlayHits = 0
+                var scrollHits = 0
+                for x in 4..<(sampleWidth - 4) {
+                    let p = rowOff + x * 4
+                    let mp = movedOff + x * 4
+                    let staticDiff = max(abs(Int(o[p]) - Int(n[p])),
+                                         max(abs(Int(o[p + 1]) - Int(n[p + 1])), abs(Int(o[p + 2]) - Int(n[p + 2]))))
+                    let movedDiff = max(abs(Int(n[p]) - Int(o[mp])),
+                                        max(abs(Int(n[p + 1]) - Int(o[mp + 1])), abs(Int(n[p + 2]) - Int(o[mp + 2]))))
+                    if staticDiff <= 6 && movedDiff >= 24 {
+                        overlayHits += 1
+                    } else if staticDiff >= 20 && movedDiff <= 8 {
+                        scrollHits += 1
+                    }
+                }
+                if overlayHits >= 2 {
+                    overlayRun += 1
+                    scrollBodyRun = 0
+                    if overlayRun >= 3 {
+                        bottomMostOverlayRow = y
+                    }
+                } else {
+                    overlayRun = 0
+                    if scrollHits >= 4 {
+                        scrollBodyRun += 1
+                        // 已扫到顶部栏后遇到连续 6 行滚动正文即停止；
+                        // 若顶边 24px 内未出现顶部栏且已进入连续正文，直接停止。
+                        if scrollBodyRun >= 6 && (bottomMostOverlayRow != nil || y > 24) {
+                            break
+                        }
+                    } else {
+                        scrollBodyRun = 0
+                    }
                 }
             }
         }
     }
-    guard let top = topMostRunStart else { return 0 }
-    // 向上留 8 行余量覆盖按钮柔和投影，且不超过选区高度的 1/3。
-    return min(height / 3, height - top + 8)
+    guard let bottom = bottomMostOverlayRow else { return 0 }
+    // 向下留 8 行余量覆盖顶部栏底部分割线/投影。
+    return min(maxScan, bottom + 1 + 8)
 }
 
 /// 延迟提交尾帧的拼接组装器：
-/// 中间帧总是在避开底部悬浮区（默认至少留出底部 25%/160px，叠加动态检测值）的安全缝处切割提交，
-/// 保证底部悬浮按钮、渐变遮罩或懒加载骨架屏不会反复印在正文中间；结束时保留尾帧剩余底部。
+/// 中间帧总是在同时避开顶部固定栏与底部悬浮区（默认至少留出底部 25%/160px，叠加动态检测值）的安全缝处切割提交，
+/// 保证顶部标题栏、底部悬浮按钮或输入框不会反复印在正文中间；结束时保留尾帧剩余底部。
 struct StitchAssembler {
     private(set) var committedParts: [CGImage] = []
     private(set) var tailImage: CGImage?
     private(set) var tailCommittedY: Int = 0
+    private(set) var topInset: Int = 0
     private(set) var bottomInset: Int = 0
     private(set) var totalHeight: Int = 0
 
@@ -688,6 +794,7 @@ struct StitchAssembler {
         committedParts.removeAll()
         tailImage = nil
         tailCommittedY = 0
+        topInset = 0
         bottomInset = 0
         totalHeight = 0
     }
@@ -696,21 +803,27 @@ struct StitchAssembler {
         committedParts = []
         tailImage = first
         tailCommittedY = 0
+        topInset = 0
         bottomInset = 0
         totalHeight = first.height
     }
 
     @discardableResult
-    mutating func append(_ image: CGImage, shift: Int, detectedBottomInset: Int = 0) -> Bool {
+    mutating func append(_ image: CGImage, shift: Int, detectedBottomInset: Int = 0, detectedTopInset: Int = 0) -> Bool {
         guard shift > 0, shift < image.height,
               let tail = tailImage, tail.width == image.width, tail.height == image.height else { return false }
         let defaultReserve = min(image.height / 4, 160)
         if detectedBottomInset > 0 {
-            bottomInset = max(bottomInset, min(detectedBottomInset, image.height / 3))
+            bottomInset = max(bottomInset, min(detectedBottomInset, min(image.height / 4, 320)))
+        }
+        if detectedTopInset > 0 {
+            topInset = max(topInset, min(detectedTopInset, min(image.height / 5, 240)))
         }
         let avoidBottom = max(defaultReserve, bottomInset)
-        // 在旧帧中选择安全切割点 oldY：尽量 ≤ height - avoidBottom，同时不小于已提交线和 shift。
-        let oldY = min(image.height, max(tailCommittedY, max(shift, image.height - avoidBottom)))
+        // 在旧帧中选择安全切割点 oldY：尽量 ≤ height - avoidBottom，
+        // 同时保证 oldY ≥ tailCommittedY 且新帧接续点 newY = oldY - shift ≥ topInset（避免把顶部固定栏印入正文）。
+        let minOldY = max(tailCommittedY, shift + topInset)
+        let oldY = min(image.height, max(minOldY, image.height - avoidBottom))
         let newY = oldY - shift
         if oldY > tailCommittedY {
             let stripHeight = oldY - tailCommittedY
@@ -775,11 +888,94 @@ struct StitchAssembler {
 }
 
 /// 将从上到下排列的图像条带拼接为单张 24-bit 不透明 RGB CGImage（去掉无用 Alpha 通道，PNG 体积直降 ~20%）。
+/// 当所有条带均为相同 32bpp 内存布局时走按行 memcpy 快速路径，比逐片段 CGContext.draw 快 2–5×。
 func stitchParts(_ parts: [CGImage]) -> CGImage? {
     guard let first = parts.first else { return nil }
+    let width = first.width
     let totalH = parts.reduce(0) { $0 + $1.height }
-    guard totalH > 0, first.width > 0,
-          let ctx = CGContext(data: nil, width: first.width, height: totalH, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+    guard totalH > 0, width > 0 else { return nil }
+
+    let alpha0 = first.alphaInfo
+    let order0 = first.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue
+    let isRGBA0 = first.bitsPerComponent == 8 && first.bitsPerPixel == 32 &&
+        (alpha0 == .premultipliedLast || alpha0 == .last || alpha0 == .noneSkipLast) && order0 == 0
+    let isBGRA0 = first.bitsPerComponent == 8 && first.bitsPerPixel == 32 &&
+        (alpha0 == .premultipliedFirst || alpha0 == .first || alpha0 == .noneSkipFirst) && order0 == CGBitmapInfo.byteOrder32Little.rawValue
+
+    if isRGBA0 || isBGRA0 {
+        let cs0 = first.colorSpace
+        let uniform = parts.allSatisfy { p in
+            p.width == width && p.bitsPerComponent == 8 && p.bitsPerPixel == 32 &&
+            p.colorSpace == cs0 &&
+            (p.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue) == order0 &&
+            (isRGBA0
+                ? (p.alphaInfo == .premultipliedLast || p.alphaInfo == .last || p.alphaInfo == .noneSkipLast)
+                : (p.alphaInfo == .premultipliedFirst || p.alphaInfo == .first || p.alphaInfo == .noneSkipFirst))
+        }
+        if uniform {
+            let dstBPR = width * 4
+            let totalBytes = dstBPR * totalH
+            let dstBase = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 16)
+            var dstY = 0
+            var copiedAll = true
+            for part in parts {
+                guard let cfData = part.dataProvider?.data,
+                      let srcBase = CFDataGetBytePtr(cfData) else {
+                    copiedAll = false
+                    break
+                }
+                let srcBPR = part.bytesPerRow
+                let needed = (part.height - 1) * srcBPR + dstBPR
+                guard CFDataGetLength(cfData) >= needed else {
+                    copiedAll = false
+                    break
+                }
+                let dstSlice = dstBase.advanced(by: dstY * dstBPR)
+                if srcBPR == dstBPR {
+                    memcpy(dstSlice, srcBase, dstBPR * part.height)
+                } else {
+                    for row in 0..<part.height {
+                        memcpy(dstSlice.advanced(by: row * dstBPR),
+                               srcBase.advanced(by: row * srcBPR),
+                               dstBPR)
+                    }
+                }
+                dstY += part.height
+            }
+            if copiedAll {
+                let outBitmapInfo: CGBitmapInfo = isRGBA0
+                    ? CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+                    : CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+                let cs = first.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+                if let provider = CGDataProvider(dataInfo: nil, data: dstBase, size: totalBytes, releaseData: { _, ptr, _ in
+                    UnsafeMutableRawPointer(mutating: ptr).deallocate()
+                }) {
+                    if let img = CGImage(
+                        width: width,
+                        height: totalH,
+                        bitsPerComponent: 8,
+                        bitsPerPixel: 32,
+                        bytesPerRow: dstBPR,
+                        space: cs,
+                        bitmapInfo: outBitmapInfo,
+                        provider: provider,
+                        decode: nil,
+                        shouldInterpolate: false,
+                        intent: .defaultIntent
+                    ) {
+                        return img
+                    }
+                    // provider 已接管 dstBase 释放权，此处不再重复释放。
+                } else {
+                    dstBase.deallocate()
+                }
+            } else {
+                dstBase.deallocate()
+            }
+        }
+    }
+
+    guard let ctx = CGContext(data: nil, width: width, height: totalH, bitsPerComponent: 8, bytesPerRow: 0, space: first.colorSpace ?? CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
         return nil
     }
     ctx.interpolationQuality = .none
@@ -788,7 +984,7 @@ func stitchParts(_ parts: [CGImage]) -> CGImage? {
     var y = totalH
     for part in parts {
         y -= part.height
-        ctx.draw(part, in: CGRect(x: 0, y: y, width: first.width, height: part.height))
+        ctx.draw(part, in: CGRect(x: 0, y: y, width: width, height: part.height))
     }
     return ctx.makeImage()
 }

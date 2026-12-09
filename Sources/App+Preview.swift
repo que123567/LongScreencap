@@ -14,6 +14,7 @@ private weak var previewSegmentSummary: NSTextField?
 private weak var previewSegmentLabel: NSTextField?
 private weak var previewPrevButton: NSButton?
 private weak var previewNextButton: NSButton?
+private var previewLoadToken: UInt64 = 0
 
 /// 支持预览窗内常用快捷键（⌘C 复制、⌘S 保存、⌘+/⌘-/⌘0 缩放、←/→ 切段、Esc 关闭）。
 private final class PreviewPanel: NSPanel {
@@ -356,9 +357,25 @@ extension App: NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func applyPreviewImage(_ image: CGImage, at index: Int) {
+        guard let scroll = previewScroll, let imageView = previewImage else { return }
+        let count = segmentCount
+        let isMulti = count > 1
+        if isMulti {
+            previewSizeLabel?.stringValue = "第 \(index + 1)/\(count) 段 · \(image.width) × \(image.height)"
+        } else {
+            previewSizeLabel?.stringValue = "\(image.width) × \(image.height) px"
+        }
+        let reasonText = stopReason.isEmpty ? "截取完成" : stopReason
+        previewReasonLabel?.stringValue = reasonText
+        previewReasonLabel?.toolTip = reasonText
+        imageView.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        layoutPreview()
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, imageView.frame.height - scroll.contentSize.height)))
+    }
+
     private func displayPreviewSegment(at index: Int) {
-        guard let scroll = previewScroll, let imageView = previewImage,
-              let image = loadSegmentImage(at: index) else { return }
+        guard previewScroll != nil, previewImage != nil else { return }
         currentSegmentIndex = index
         let count = segmentCount
         let isMulti = count > 1
@@ -370,20 +387,39 @@ extension App: NSWindowDelegate {
             previewSegmentLabel?.stringValue = "第 \(index + 1) / \(count) 段"
             previewPrevButton?.isEnabled = index > 0
             previewNextButton?.isEnabled = index + 1 < count
-            previewSizeLabel?.stringValue = "第 \(index + 1)/\(count) 段 · \(image.width) × \(image.height)"
             previewCopyButton?.title = "复制本段"
             previewSaveButton?.title = "保存 \(count) 段 \(exportFormat.shortLabel)…"
         } else {
-            previewSizeLabel?.stringValue = "\(image.width) × \(image.height) px"
             previewCopyButton?.title = "复制"
             previewSaveButton?.title = "保存 \(exportFormat.shortLabel)…"
         }
-        let reasonText = stopReason.isEmpty ? "截取完成" : stopReason
-        previewReasonLabel?.stringValue = reasonText
-        previewReasonLabel?.toolTip = reasonText
-        imageView.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-        layoutPreview()
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, imageView.frame.height - scroll.contentSize.height)))
+
+        previewLoadToken &+= 1
+        let token = previewLoadToken
+
+        // 末段直接复用内存缓存；已落盘分段在后台线程解码，避免 60,000px PNG 阻塞主线程。
+        if index >= 0 && index < sealedSegments.count {
+            let seg = sealedSegments[index]
+            previewSizeLabel?.stringValue = "第 \(index + 1)/\(count) 段 · \(seg.width) × \(seg.height)（加载中…）"
+            let url = seg.fileURL
+            Task.detached(priority: .userInitiated) {
+                let decoded: CGImage?
+                if let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
+                    decoded = CGImageSourceCreateImageAtIndex(src, 0, nil)
+                } else {
+                    decoded = nil
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, previewLoadToken == token, let decoded else { return }
+                    self.applyPreviewImage(decoded, at: index)
+                }
+            }
+            return
+        }
+
+        if let image = stitchImage() {
+            applyPreviewImage(image, at: index)
+        }
     }
 
     @objc private func prevPreviewSegment() { stepPreviewSegment(-1) }
@@ -609,40 +645,72 @@ extension App: NSWindowDelegate {
         setStatus("正在保存 \(count) 张分段 \(chosenFormat.shortLabel)…")
 
         Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            var savedURLs: [URL] = []
-            var allOK = true
+            // 多段并行导出（限流最多 4 路并发）：既能吃满多核加速，又避免 10 段 1 亿像素大图同时解码引发内存峰值过高。
+            enum ExportJob: Sendable {
+                case sealed(index: Int, source: URL, dest: URL)
+                case tail(index: Int, image: CGImage, dest: URL)
+            }
+            var jobs: [ExportJob] = []
+            jobs.reserveCapacity(sealedSnapshot.count + (tailImage == nil ? 0 : 1))
             for (i, seg) in sealedSnapshot.enumerated() {
                 let dest = dir.appendingPathComponent(String(format: "%@_%02d.%@", stem, i + 1, ext))
-                if chosenFormat == .png {
-                    do {
-                        if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-                        try fm.copyItem(at: seg.fileURL, to: dest)
-                        savedURLs.append(dest)
-                    } catch {
-                        allOK = false
-                        break
-                    }
-                } else {
-                    guard let src = CGImageSourceCreateWithURL(seg.fileURL as CFURL, nil),
-                          let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
-                          encodeImage(img, format: .jpeg, to: dest) else {
-                        allOK = false
-                        break
-                    }
-                    savedURLs.append(dest)
-                }
+                jobs.append(.sealed(index: i, source: seg.fileURL, dest: dest))
             }
-            if allOK, let tail = tailImage {
-                let dest = dir.appendingPathComponent(String(format: "%@_%02d.%@", stem, sealedSnapshot.count + 1, ext))
-                if encodeImage(tail, format: chosenFormat, to: dest) {
-                    savedURLs.append(dest)
-                } else {
-                    allOK = false
-                }
+            if let tail = tailImage {
+                let tailIndex = sealedSnapshot.count
+                let dest = dir.appendingPathComponent(String(format: "%@_%02d.%@", stem, tailIndex + 1, ext))
+                jobs.append(.tail(index: tailIndex, image: tail, dest: dest))
             }
-            let finalOK = allOK
-            let finalURLs = savedURLs
+
+            let maxConcurrent = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+            let results: [(Int, URL?)] = await withTaskGroup(of: (Int, URL?).self) { group in
+                func enqueue(_ job: ExportJob) {
+                    group.addTask {
+                        switch job {
+                        case let .sealed(i, srcURL, dest):
+                            if chosenFormat == .png {
+                                let fm = FileManager.default
+                                do {
+                                    if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                                    try fm.copyItem(at: srcURL, to: dest)
+                                    return (i, dest)
+                                } catch {
+                                    return (i, nil)
+                                }
+                            } else {
+                                guard let src = CGImageSourceCreateWithURL(srcURL as CFURL, nil),
+                                      let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                                      encodeImage(img, format: .jpeg, to: dest) else {
+                                    return (i, nil)
+                                }
+                                return (i, dest)
+                            }
+                        case let .tail(i, img, dest):
+                            return encodeImage(img, format: chosenFormat, to: dest) ? (i, dest) : (i, nil)
+                        }
+                    }
+                }
+
+                var nextIdx = 0
+                while nextIdx < min(maxConcurrent, jobs.count) {
+                    enqueue(jobs[nextIdx])
+                    nextIdx += 1
+                }
+                var collected: [(Int, URL?)] = []
+                collected.reserveCapacity(jobs.count)
+                for await item in group {
+                    collected.append(item)
+                    if nextIdx < jobs.count {
+                        enqueue(jobs[nextIdx])
+                        nextIdx += 1
+                    }
+                }
+                return collected
+            }
+
+            let sorted = results.sorted { $0.0 < $1.0 }
+            let finalOK = !sorted.isEmpty && sorted.allSatisfy { $0.1 != nil }
+            let finalURLs = sorted.compactMap { $0.1 }
             await MainActor.run {
                 if finalOK && !finalURLs.isEmpty {
                     Log.write("saved \(finalURLs.count) segmented \(chosenFormat.shortLabel)s (totalHeight=\(totalH)) to \(dir.path)")

@@ -431,3 +431,207 @@ do {
            "Sealed segment + continued segment must reconstruct full image byte-for-byte")
     print("PASS: sealSegment conserves exact pixels, avoids slicing text lines, and resumes seamlessly")
 }
+
+// 验证小端 32BGRA（macOS ScreenCaptureKit 原生格式）快速采样路径与 stitchParts 直拷路径，
+// 确保与 RGBA 路径在像素与拼接结果上比特级等价。
+do {
+    func bgraDocument(_ offset: Int, height: Int = 300) -> CGImage {
+        let width = 200
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let row = y + offset
+            for x in 0..<width {
+                var hash = UInt64(row + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+                hash ^= hash >> 23
+                let r = UInt8(hash & 255)
+                let g = UInt8((hash >> 8) & 255)
+                let b = UInt8((hash >> 16) & 255)
+                let p = (y * width + x) * 4
+                bytes[p] = b
+                bytes[p + 1] = g
+                bytes[p + 2] = r
+                bytes[p + 3] = 255
+            }
+        }
+        let info = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info,
+                       provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    }
+
+    let rgba0 = document(0, height: 300)
+    let bgra0 = bgraDocument(0, height: 300)
+    assert(pixels(bgra0) == pixels(rgba0), "BGRA fast path pixels() must match RGBA bit-for-bit")
+
+    let bgra1 = bgraDocument(120, height: 300)
+    assert(displacement(pixels(bgra0), pixels(bgra1), height: 300) == 120)
+
+    var assembler = StitchAssembler()
+    assembler.start(with: bgra0)
+    assert(assembler.append(bgra1, shift: 120))
+    assert(assembler.append(bgraDocument(260, height: 300), shift: 140))
+    let stitched = stitchParts(assembler.allParts())!
+    let expected = document(0, height: 560)
+    assert(stitched.height == 560)
+    assert(pixels(stitched) == pixels(expected), "BGRA stitchParts memcpy fast path must reconstruct exact pixels")
+    print("PASS: native 32BGRA fast sampling and stitchParts memcpy path match RGBA bit-for-bit")
+}
+
+// 验证顶部固定栏 + 底部固定输入框同时存在（含大步长挤压切缝场景）：
+// 顶部栏必须被 detectTopOverlay 准确检出，且 StitchAssembler 拼接后顶部栏只在整图顶端出现 1 次、
+// 底部栏只在整图底端出现 1 次，中间正文区域与无遮挡纯正文逐像素完全一致。
+do {
+    func frameWithTopAndBottomChrome(_ offset: Int, height: Int = 1200, topH: Int = 48, bottomH: Int = 160) -> CGImage {
+        let width = 200
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let isTop = y < topH
+            let isBot = y >= height - bottomH
+            let row = isTop ? (50000 + y) : (isBot ? (80000 + (y - (height - bottomH))) : (y + offset))
+            for x in 0..<width {
+                var hash = UInt64(row + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+                hash ^= hash >> 23
+                let p = (y * width + x) * 4
+                if isTop {
+                    // 顶部标题栏：浅灰底 + 中间标题文字带 + 底部分割线
+                    let bar: UInt8 = (y == topH - 1) ? 180 : ((x > 20 && x < 140 && y >= 6 && y <= topH - 6) ? UInt8(40 + (hash & 60)) : 244)
+                    bytes[p] = bar; bytes[p + 1] = bar; bytes[p + 2] = bar
+                } else if isBot {
+                    // 底部输入框：顶部 4px 边框/阴影 + 留白输入区 + 底部图标栏
+                    let relY = y - (height - bottomH)
+                    let box: UInt8 = (relY < 4 || (relY >= bottomH - 12 && x > 140 && x < 185)) ? UInt8(50 + (hash & 70)) : 248
+                    bytes[p] = box; bytes[p + 1] = box; bytes[p + 2] = box
+                } else {
+                    bytes[p] = UInt8(hash & 255)
+                    bytes[p + 1] = UInt8((hash >> 8) & 255)
+                    bytes[p + 2] = UInt8((hash >> 16) & 255)
+                }
+            }
+        }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    }
+
+    let f0 = frameWithTopAndBottomChrome(0, height: 1200, topH: 30, bottomH: 36)
+    let f1 = frameWithTopAndBottomChrome(300, height: 1200, topH: 30, bottomH: 36)
+    let f2 = frameWithTopAndBottomChrome(720, height: 1200, topH: 30, bottomH: 36)
+    let f3 = frameWithTopAndBottomChrome(1520, height: 1200, topH: 30, bottomH: 36)
+    let p0 = pixels(f0), p1 = pixels(f1), p2 = pixels(f2)
+    let d1 = displacement(p0, p1, height: 1200)
+    let d2 = displacement(p1, p2, height: 1200)
+    assert(d1 == 300 && d2 == 420, "Displacement must still match with top & bottom chrome: got \(String(describing: d1)), \(String(describing: d2))")
+
+    let top1 = detectTopOverlay(p0, p1, height: 1200, shift: 300)
+    let bot1 = detectBottomOverlay(p0, p1, height: 1200, shift: 300)
+    assert(top1 >= 30 && top1 <= 50, "detectTopOverlay should detect 30px header (+margin), got \(top1)")
+    assert(bot1 >= 36 && bot1 <= 56, "detectBottomOverlay should detect 36px bottom bar (+margin), got \(bot1)")
+
+    var assembler = StitchAssembler()
+    assembler.start(with: f0)
+    assert(assembler.append(f1, shift: 300, detectedBottomInset: bot1, detectedTopInset: top1))
+    let top2 = detectTopOverlay(p1, p2, height: 1200, shift: 420)
+    let bot2 = detectBottomOverlay(p1, p2, height: 1200, shift: 420)
+    assert(assembler.append(f2, shift: 420, detectedBottomInset: bot2, detectedTopInset: top2))
+    // 极端挤压切缝场景：shift=800 + avoidBottom=400 = 1200（无顶部避让时 newY=0 会把顶部栏印进正文），
+    // 有顶部避让后 oldY >= shift + topInset，确保 newY >= topInset 彻底排除顶部栏。
+    assert(assembler.append(f3, shift: 800, detectedBottomInset: 400, detectedTopInset: top1))
+
+    let stitched = stitchParts(assembler.allParts())!
+    assert(stitched.height == 1200 + 300 + 420 + 800)
+    // 验证整个正文区间 [30, totalH - 36) 与纯正文完全一致（顶部栏与底部栏均未印入正文）。
+    let bodyStart = 30
+    let bodyEnd = stitched.height - 36
+    let bodyCrop = stitched.cropping(to: CGRect(x: 0, y: bodyStart, width: 200, height: bodyEnd - bodyStart))!
+    let expectedBody = document(bodyStart, height: bodyEnd - bodyStart)
+    assert(sourceBytes(bodyCrop) == sourceBytes(expectedBody),
+           "Top/bottom chrome must never bleed into stitched body content")
+    print("PASS: top & bottom fixed chrome both detected and completely excluded from stitched body")
+}
+
+// 验证纯正文无固定栏页面上，detectTopOverlay 与 detectBottomOverlay 均零误报。
+do {
+    let a = pixels(document(0, height: 600))
+    let b = pixels(document(240, height: 600))
+    assert(detectTopOverlay(a, b, height: 600, shift: 240) == 0, "Pure scrolling content must not trigger top overlay")
+    assert(detectBottomOverlay(a, b, height: 600, shift: 240) == 0, "Pure scrolling content must not trigger bottom overlay")
+    print("PASS: top & bottom overlay detectors produce zero false positives on pure scrolling content")
+}
+
+// 验证 stitchParts 在混合 RGBA 与 BGRA 片段时自动安全回退 CGContext 路径且像素完全正确。
+do {
+    func makeBGRAStrip(_ offset: Int, height: Int) -> CGImage {
+        let width = 200
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let row = y + offset
+            for x in 0..<width {
+                var hash = UInt64(row + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+                hash ^= hash >> 23
+                let p = (y * width + x) * 4
+                bytes[p] = UInt8((hash >> 16) & 255)
+                bytes[p + 1] = UInt8((hash >> 8) & 255)
+                bytes[p + 2] = UInt8(hash & 255)
+            }
+        }
+        let info = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info,
+                       provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    }
+    let partRGBA = document(0, height: 150)
+    let partBGRA = makeBGRAStrip(150, height: 150)
+    let mixed = stitchParts([partRGBA, partBGRA])!
+    assert(mixed.height == 300)
+    assert(pixels(mixed) == pixels(document(0, height: 300)), "Mixed RGBA/BGRA stitchParts fallback must preserve exact pixels")
+    print("PASS: stitchParts safely falls back to CGContext on mixed RGBA/BGRA inputs")
+}
+
+// 验证正文含连续竖直表格边框线时，detectTopOverlay 与 detectBottomOverlay 遇正文滚动行即停扫，
+// 绝不跨过正文将表格竖线误报为超大 topInset/bottomInset（防底部输入框或顶部栏被切进正文出现 2 次）。
+do {
+    func tablePageWithChrome(_ offset: Int, height: Int = 1200, topH: Int = 48, bottomH: Int = 120) -> CGImage {
+        let width = 200
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let isTop = y < topH
+            let isBot = y >= height - bottomH
+            let docY = y + offset
+            for x in 0..<width {
+                let p = (y * width + x) * 4
+                if isTop {
+                    let v: UInt8 = (y >= 14 && y <= 34 && x > 20 && x < 140) ? 60 : 244
+                    bytes[p] = v; bytes[p + 1] = v; bytes[p + 2] = v
+                } else if isBot {
+                    let rel = y - (height - bottomH)
+                    let v: UInt8 = (rel < 4 || (rel > bottomH - 16 && x > 20 && x < 180)) ? 70 : 248
+                    bytes[p] = v; bytes[p + 1] = v; bytes[p + 2] = v
+                } else {
+                    // 正文含 3 条竖直表格线（静止在固定列 x=40,100,160），且在 docY >= 400 开始出现
+                    if docY >= 400 && (x == 40 || x == 100 || x == 160) {
+                        bytes[p] = 120; bytes[p + 1] = 120; bytes[p + 2] = 120
+                    } else {
+                        var hash = UInt64(docY + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+                        hash ^= hash >> 23
+                        bytes[p] = UInt8(hash & 255)
+                        bytes[p + 1] = UInt8((hash >> 8) & 255)
+                        bytes[p + 2] = UInt8((hash >> 16) & 255)
+                    }
+                }
+            }
+        }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    }
+
+    let p0 = pixels(tablePageWithChrome(0))
+    let p1 = pixels(tablePageWithChrome(350))
+    let topDet = detectTopOverlay(p0, p1, height: 1200, shift: 350)
+    let botDet = detectBottomOverlay(p0, p1, height: 1200, shift: 350)
+    assert(topDet >= 34 && topDet <= 70, "Vertical table lines in body must not inflate topInset, got \(topDet)")
+    assert(botDet >= 120 && botDet <= 140, "Vertical table lines in body must not inflate bottomInset, got \(botDet)")
+    print("PASS: vertical table borders in scrolling body never inflate top/bottom overlay heights")
+}
