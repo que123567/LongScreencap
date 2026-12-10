@@ -40,77 +40,185 @@ extension App {
         selectArea()
     }
 
+    /// 预览窗或菜单栏触发“重截 / 开始新截图”时，若存在 >3000px 未保存长图，先给轻量确认防误丢。
+    @objc func startNewCaptureWithConfirmation() {
+        guard !capturing && !selecting && !stopping else { return }
+        if hasUnsavedCapture && overallTotalHeight > 3000 {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "当前截图尚未保存"
+            let segDesc = segmentCount > 1 ? "共 \(segmentCount) 段、" : ""
+            alert.informativeText = "重新框选将替换已截取的 \(segDesc)\(overallTotalHeight) px 截图，确定继续？"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "放弃并重截")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        startNewCapture()
+    }
+
+    @objc func repeatLastCapture() {
+        guard !capturing && !selecting && !stopping else { return }
+        guard let lastRect = lastSelectionRect, let screenID = lastSelectionScreenID else {
+            showToast("暂无上次选区记录，请先框选一次", symbol: "crop")
+            selectArea()
+            return
+        }
+        if hasUnsavedCapture {
+            if previewWindow?.isVisible == true { showPreview(); return }
+            if overallTotalHeight > 3000 {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "当前截图尚未保存"
+                alert.informativeText = "按上次选区重截将替换未保存的 \(overallTotalHeight) px 截图，确定继续？"
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "继续重截")
+                alert.addButton(withTitle: "先看预览")
+                if alert.runModal() != .alertFirstButtonReturn {
+                    showPreview()
+                    return
+                }
+            }
+            clearResult()
+        } else if hasCapture {
+            clearResult()
+        }
+        guard !automatic || AXIsProcessTrusted() else {
+            setStatus("自动滚动需要辅助功能权限，请在系统设置中开启或切为手动滚动")
+            showPermissionGuide(.accessibility)
+            return
+        }
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == screenID
+        }) else {
+            showToast("上次截图所在显示器已断开，请重新框选", symbol: "display.trianglebadge.exclamationmark")
+            selectArea()
+            return
+        }
+        phase = .selecting
+        startCapture(on: screen, localRect: lastRect)
+    }
+
     @objc func switchToManualDuringCapture() {
         guard capturing && sessionAutomatic else { return }
         sessionAutomatic = false
         activeSession?.buffersFrames = true
         activeSession?.resetPending()
         updateHUDModeAppearance(paused: false)
-        setStatus("已切为手动滚动 · 请向下滚动 · Esc 保存")
+        setStatus("已切为手动滚动 · 请向下滚动 · Esc 完成")
         Log.write("user switched to manual during capture")
         buildStatusMenu()
     }
 
     @objc func selectArea() {
         guard !capturing && !selecting && !stopping else { return }
+        dismissPermissionGuide()
+        if hasUnsavedCapture {
+            // 有未保存截图时先切回预览，避免关窗后再按 ⌘⇧9 静默覆盖。
+            showPreview()
+            return
+        }
         if hasCapture {
-            // 预览窗仍打开时切回预览防误丢；预览窗已关闭则直接清理旧图开始新截图。
-            if previewWindow?.isVisible == true { showPreview(); return }
             clearResult()
         }
         guard !automatic || AXIsProcessTrusted() else {
-            let msg = "自动滚动需要辅助功能权限，请在系统设置中开启或切为手动滚动"
-            setStatus(msg)
-            showToast(msg, symbol: "lock.shield", duration: 3.2)
+            setStatus("自动滚动需要辅助功能权限，请在系统设置中开启或切为手动滚动")
+            showPermissionGuide(.accessibility)
             return
         }
         phase = .selecting
         for screen in NSScreen.screens { showRegionSelector(screen) }
     }
 
+    /// 同步获取指定屏幕上所有可见普通窗口边界（Cocoa 局部坐标），不触发权限弹窗。
+    private func visibleWindowGuides(for screen: NSScreen) -> [WindowGuide] {
+        guard let displayNum = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return [] }
+        let displayBounds = CGDisplayBounds(displayNum.uint32Value)
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var guides: [WindowGuide] = []
+        for info in infoList {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != myPID,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  cgRect.width >= 120, cgRect.height >= 120,
+                  cgRect.intersects(displayBounds) else { continue }
+            let localX = cgRect.minX - displayBounds.minX
+            let localY = displayBounds.height - (cgRect.maxY - displayBounds.minY)
+            let localRect = NSRect(x: localX, y: localY, width: cgRect.width, height: cgRect.height)
+            let appName = (info[kCGWindowOwnerName as String] as? String) ?? "目标窗口"
+            guides.append(WindowGuide(rect: localRect, appName: appName))
+        }
+        return guides
+    }
+
     /// 将屏幕坐标换算成窗口内逻辑点；采集完整窗口后再按整数像素裁剪。
     func showRegionSelector(_ screen: NSScreen) {
         let overlay = SelectionWindow(contentRect:screen.frame, styleMask:.borderless, backing:.buffered, defer:false)
         overlay.level = .screenSaver; overlay.isOpaque = false; overlay.backgroundColor = .clear
-        let view = SelectionView(frame:NSRect(origin:.zero,size:screen.frame.size)); overlay.contentView = view
+        let view = SelectionView(frame:NSRect(origin:.zero,size:screen.frame.size))
+        view.windowGuides = visibleWindowGuides(for: screen)
+        view.initialAutomatic = automatic
+        view.onModeChanged = { [weak self] isAuto in
+            guard let self else { return }
+            self.automatic = isAuto
+            UserDefaults.standard.set(!isAuto, forKey: "manualScrolling")
+            self.buildStatusMenu()
+        }
+        overlay.contentView = view
         view.done = { [weak self] rect in
             guard let self else { return }
             self.overlays.forEach { $0.orderOut(nil) }; self.overlays.removeAll(); self.phase = .idle
             guard let rect else { self.show(); return }
+            // 用户在框选浮动条里切回自动模式时再次确认辅助功能权限
+            if self.automatic && !AXIsProcessTrusted() {
+                self.showPermissionGuide(.accessibility)
+                self.show()
+                return
+            }
             self.phase = .selecting
-            self.captureScreenFrame = screen.frame
-            self.captureSelectionScreenRect = NSRect(x: screen.frame.minX + rect.minX, y: screen.frame.minY + rect.minY, width: rect.width, height: rect.height)
-            let cfg = SCStreamConfiguration()
-            cfg.sourceRect = CGRect(x:rect.minX,y:screen.frame.height-rect.maxY,width:rect.width,height:rect.height)
-            // 尺寸不在这里写死；定位到目标窗口后必然用窗口像素尺寸覆盖。
-            cfg.showsCursor = false
-            self.config = cfg
-            let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber).uint32Value
-            let bounds = CGDisplayBounds(id)
-            self.scrollPoint = CGPoint(x:bounds.minX+rect.midX,y:bounds.minY+screen.frame.height-rect.midY)
-            Task { @MainActor in
+            self.startCapture(on: screen, localRect: rect)
+        }
+        overlays.append(overlay); NSApp.activate(ignoringOtherApps:true)
+        overlay.makeKeyAndOrderFront(nil); overlay.makeFirstResponder(view)
+    }
+
+    private func startCapture(on screen: NSScreen, localRect rect: NSRect) {
+        self.captureScreenFrame = screen.frame
+        self.captureSelectionScreenRect = NSRect(x: screen.frame.minX + rect.minX, y: screen.frame.minY + rect.minY, width: rect.width, height: rect.height)
+        let cfg = SCStreamConfiguration()
+        cfg.sourceRect = CGRect(x: rect.minX, y: screen.frame.height - rect.maxY, width: rect.width, height: rect.height)
+        cfg.showsCursor = false
+        self.config = cfg
+        let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber).uint32Value
+        let bounds = CGDisplayBounds(id)
+        self.scrollPoint = CGPoint(x: bounds.minX + rect.midX, y: bounds.minY + screen.frame.height - rect.midY)
+        Task { @MainActor in
             // begin() 在同一作用域内会把阶段推进到 capturing；只在仍处于框选准备时才回落。
             defer { if self.phase == .selecting { self.phase = .idle }; self.buildStatusMenu() }
-            try? await Task.sleep(nanoseconds:200_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
             var element: AXUIElement?
             var pid: pid_t = 0
             if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(self.scrollPoint.x), Float(self.scrollPoint.y), &element) == .success, let element {
                 AXUIElementGetPid(element, &pid)
             }
-            self.targetApp = pid > 0 && pid != ProcessInfo.processInfo.processIdentifier ? NSRunningApplication(processIdentifier:pid) : nil
+            self.targetApp = pid > 0 && pid != ProcessInfo.processInfo.processIdentifier ? NSRunningApplication(processIdentifier: pid) : nil
             guard !self.automatic || self.targetApp != nil else {
                 let msg = "无法确定滚动目标，请框选其他应用的内容区域"
                 self.setStatus(msg); self.showToast(msg, symbol: "exclamationmark.triangle"); self.show(); return
             }
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly:true)
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 guard content.displays.contains(where: { $0.displayID == id }) else {
                     let msg = "所选屏幕已断开，请重新框选"
                     self.hideHUD(); self.setStatus(msg); self.showToast(msg, symbol: "display.trianglebadge.exclamationmark"); self.show(); return
                 }
                 if self.targetApp == nil {
                     let selected = content.windows.first { $0.windowLayer == 0 && $0.frame.contains(self.scrollPoint) && $0.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier }
-                    self.targetApp = selected?.owningApplication.flatMap { NSRunningApplication(processIdentifier:$0.processID) }
+                    self.targetApp = selected?.owningApplication.flatMap { NSRunningApplication(processIdentifier: $0.processID) }
                 }
                 let selection = CGRect(x: bounds.minX + cfg.sourceRect.minX,
                                        y: bounds.minY + cfg.sourceRect.minY,
@@ -120,12 +228,15 @@ extension App {
                     $0.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier &&
                     (self.targetApp == nil || $0.owningApplication?.processID == self.targetApp?.processIdentifier)
                 }
-                guard let targetWindow = candidates.first(where: { windowCrop(selection:selection,window:$0.frame) != nil }),
-                      let crop = windowCrop(selection:selection,window:targetWindow.frame) else {
+                guard let targetWindow = candidates.first(where: { windowCrop(selection: selection, window: $0.frame) != nil }),
+                      let crop = windowCrop(selection: selection, window: targetWindow.frame) else {
                     let msg = "请在同一个目标窗口内部框选滚动正文"
                     self.setStatus(msg); self.showToast(msg, symbol: "macwindow.badge.plus")
                     self.show(); return
                 }
+                // 记住本次合法选区，供「按上次选区再截一次 (⌘⇧R)」复用。
+                self.lastSelectionRect = rect
+                self.lastSelectionScreenID = id
                 // Capture the window's own surface, not the composited desktop.
                 // Overlapping HUD/preview windows cannot become part of the frame.
                 self.captureCrop = crop
@@ -134,19 +245,15 @@ extension App {
                 cfg.width = Int((targetWindow.frame.width * screen.backingScaleFactor).rounded())
                 cfg.height = Int((targetWindow.frame.height * screen.backingScaleFactor).rounded())
                 cfg.ignoreShadowsSingleWindow = true
-                self.filter = SCContentFilter(desktopIndependentWindow:targetWindow)
+                self.filter = SCContentFilter(desktopIndependentWindow: targetWindow)
                 self.begin()
             } catch {
                 self.hideHUD()
-                let msg = "无法采集屏幕，请检查屏幕录制权限"
                 self.setStatus("无法采集屏幕：\(error.localizedDescription)。请检查屏幕录制权限；不会自动重新申请。")
-                self.showToast(msg, symbol: "lock.shield", duration: 3.2)
+                self.showPermissionGuide(.screenCapture)
                 self.show()
             }
-            }
         }
-        overlays.append(overlay); NSApp.activate(ignoringOtherApps:true)
-        overlay.makeKeyAndOrderFront(nil); overlay.makeFirstResponder(view)
     }
 
     func scrollDown(fraction: Double) {
@@ -225,6 +332,7 @@ extension App {
     func begin() {
         clearSealedSegments()
         stitcher.reset(); cachedStitchedImage = nil; previous = nil; totalHeight = 0
+        lastCaptureSaved = false
         discardPending = false
         sessionAutomatic = automatic
         phase = .capturing; stopReason = ""
@@ -337,15 +445,17 @@ extension App {
                     unstable = 0
                     try Task.checkCancellation()
                     let reference = previous
-                    // detached 闭包读不了 MainActor 状态，反向探测开关先取成值；
+                    // detached 闭包读不了 MainActor 状态，反向探测开关与已知固定栏高度先取成值；
                     // 位移匹配、周期尾剥离与顶/底部浮层检测全部在后台线程一次性完成，避免阻塞主线程。
-                    let wantReverse = !sessionAutomatic
+                    let wantReverse = !sessionAutomatic || failures > 0 || recovery.attempts > 0
+                    let knownTopInset = stitcher.topInset
+                    let knownBottomInset = stitcher.bottomInset
                     let (data, matched, reverse, peeledShift, peelSteps, detectedOverlay, detectedTopOverlay) = await Task.detached(priority: .userInitiated) {
                         let data = sampledData ?? pixels(image)
                         guard let reference else {
                             return (data, nil as Int?, nil as Int?, nil as Int?, [(Int, Int)](), 0, 0)
                         }
-                        let pair = displacementPair(reference, data, height: image.height, wantReverse: wantReverse)
+                        let pair = displacementPair(reference, data, height: image.height, wantReverse: wantReverse, topInset: knownTopInset, bottomInset: knownBottomInset)
                         var effective = pair.forward
                         var steps: [(Int, Int)] = []
                         let hasReverseConflict = (pair.reverse ?? 0) > 0
@@ -391,6 +501,7 @@ extension App {
                                     effective = nil
                                 } else {
                                     failures = 0
+                                    updateCaptureBorderWarning("近似周期重复 · 已暂停防重")
                                     setStatus("内容近似周期重复，已暂停防重 · 请继续滚动")
                                     try await Task.sleep(nanoseconds: 1_000_000)
                                     continue
@@ -406,13 +517,31 @@ extension App {
                             if failures <= 3 || failures % 20 == 0 {
                                 Log.write("match failed #\(failures) height=\(totalHeight)")
                             }
-                            setStatus("等待画面稳定 · Esc 停止")
+                            setStatus("等待画面稳定 · Esc 完成")
+                            // 自动模式下若检测到画面已落在 previous 上方（例如撞底误回退或回退过头），
+                            // 绝不继续向上越退越远，而是向前补滚回到 previous 对齐位置。
+                            if sessionAutomatic, matched == nil, let r = reverse, r > 0 {
+                                if recovery.backtrackFraction() != nil {
+                                    stableSteps = 0
+                                    minAutoScrollInterval = 0.30
+                                    postScrollWaitNs = 160_000_000
+                                    let forwardStep = min(0.45, max(0.05, Double(r) / Double(image.height)))
+                                    Log.write(String(format: "auto reverse detected r=%d height=%d; realigning forward fraction=%.2f", r, totalHeight, forwardStep))
+                                    updateCaptureBorderWarning("正在重新对齐…")
+                                    setStatus("正在重新对齐 · Esc 完成")
+                                    scrollDown(fraction: forwardStep)
+                                    failures = 0
+                                    try await Task.sleep(nanoseconds: 500_000_000)
+                                    continue
+                                }
+                            }
                             if sessionAutomatic && failures >= 2, let fraction = recovery.backtrackFraction() {
                                 // 偶发回退临时退回保守节奏，连续稳定 4 步后可自动恢复。
                                 stableSteps = 0
                                 minAutoScrollInterval = 0.30
                                 postScrollWaitNs = 160_000_000
-                                setStatus("自动回退重试 · Esc 停止")
+                                updateCaptureBorderWarning("自动回退重试中…")
+                                setStatus("自动回退重试 · Esc 完成")
                                 // 第 2/3 次回退适度加大步幅，防止高倍率 App 滚穿 >110% 时 14% 小步拉不回重叠区。
                                 let backStep = recovery.attempts == 1 ? fraction : min(0.35, fraction * 2.0)
                                 scrollDown(fraction: -backStep)
@@ -424,10 +553,12 @@ extension App {
                                     session.buffersFrames = true
                                     session.resetPending()
                                     updateHUDModeAppearance(paused: false)
+                                    updateCaptureBorderWarning("已转手动 · 向上稍退恢复重叠")
                                     buildStatusMenu()
                                     Log.write("match failed after 3 backtracks; switched to manual for this session")
-                                    setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 保存")
+                                    setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 完成")
                                 } else if !sessionAutomatic && failures >= 4 {
+                                    updateCaptureBorderWarning("重叠不足 · 请向上轻回滚")
                                     setStatus("画面重叠不足 · 请向上回滚到预览末尾再继续")
                                 }
                                 try await Task.sleep(nanoseconds: sessionAutomatic ? 400_000_000 : 1_000_000)
@@ -435,6 +566,7 @@ extension App {
                             continue
                         }
                         failures = 0
+                        updateCaptureBorderWarning(nil)
                         let wasRecovering = recovery.attempts > 0
                         recovery.recovered()
                         if d > 0 {

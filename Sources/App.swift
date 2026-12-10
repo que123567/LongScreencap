@@ -2,14 +2,33 @@ import Cocoa
 import ScreenCaptureKit
 import Carbon
 
-/// 导出图片格式：默认 JPEG（90% 高清小体积，全平台兼容），可随时切回无损 PNG。
+/// 导出图片格式：默认 JPEG（90% 高清小体积，全平台兼容），可切无损 PNG 或多页 PDF。
 enum ExportFormat: String, Sendable {
     case jpeg
     case png
+    case pdf
 
-    var fileExtension: String { self == .jpeg ? "jpg" : "png" }
-    var shortLabel: String { self == .jpeg ? "JPEG" : "PNG" }
-    var menuLabel: String { self == .jpeg ? "JPEG（高清）" : "PNG（无损）" }
+    var fileExtension: String {
+        switch self {
+        case .jpeg: return "jpg"
+        case .png: return "png"
+        case .pdf: return "pdf"
+        }
+    }
+    var shortLabel: String {
+        switch self {
+        case .jpeg: return "JPEG"
+        case .png: return "PNG"
+        case .pdf: return "PDF"
+        }
+    }
+    var menuLabel: String {
+        switch self {
+        case .jpeg: return "JPEG（高清）"
+        case .png: return "PNG（无损）"
+        case .pdf: return "PDF（多页归档）"
+        }
+    }
 }
 
 /// 超过单段上限时封存到临时目录的分段 PNG 元数据。
@@ -31,6 +50,8 @@ struct SealedSegment: Sendable {
     var captureCrop = CGRect.zero
     var captureWindowSize = CGSize.zero
     var captureSelectionScreenRect = NSRect.zero
+    var lastSelectionRect: NSRect?
+    var lastSelectionScreenID: CGDirectDisplayID?
     var frameRate = 60
     var exportFormat: ExportFormat = .jpeg
     var distanceView: NSView!
@@ -39,12 +60,17 @@ struct SealedSegment: Sendable {
     var hudDot: NSView?, hudModeBadge: NSTextField?, hudManualButton: NSButton?
     // 按钮栈和缩略图盒高度约束：窗口随缩略图增高时用来保证按钮始终可见。
     var hudButtons: NSStackView!, hudThumbHeight: NSLayoutConstraint?
+    var captureBorderWindow: HUDWindow?
+    var captureBorderView: CaptureBorderView?
     var toastWindow: NSPanel?
     var toastTask: Task<Void, Never>?
+    var toastActionHandler: (() -> Void)?
+    var permissionPanel: NSPanel?
     var previewWindow: NSPanel?, previewImage: NSImageView?, previewScroll: NSScrollView?, previewSizeLabel: NSTextField!, previewReasonLabel: NSTextField?
     var statusHeader: NSMenuItem?
     var captureScreenFrame = NSRect.zero
     var discardPending = false
+    var lastCaptureSaved = false
     var lastThumb: Date?
     var distanceSlider: NSSlider!
     var distanceLabel: NSTextField!
@@ -68,10 +94,12 @@ struct SealedSegment: Sendable {
     var segmentCount: Int { sealedSegments.count + (stitcher.isEmpty ? 0 : 1) }
     var overallTotalHeight: Int { sealedTotalHeight + totalHeight }
     var hasCapture: Bool { !stitcher.isEmpty || !sealedSegments.isEmpty }
+    var hasUnsavedCapture: Bool { hasCapture && !lastCaptureSaved }
     var item: NSStatusItem!
     var scrollPoint = CGPoint.zero
     var targetApp: NSRunningApplication?
     var startHotKey: EventHotKeyRef?
+    var repeatHotKey: EventHotKeyRef?
     var hotKey: EventHotKeyRef?
     var escapeHotKey: EventHotKeyRef?
     var stopReason = ""
@@ -117,6 +145,9 @@ struct SealedSegment: Sendable {
                 if key.id == 3 {
                     owner.item.menu?.cancelTracking()
                     owner.selectArea()
+                } else if key.id == 4 {
+                    owner.item.menu?.cancelTracking()
+                    owner.repeatLastCapture()
                 } else {
                     // 停止热键随前台应用动态注册/注销；这里是注销竞态的兜底，
                     // 按键已被 Carbon 消费，切走目标应用时不响应也不转发。
@@ -133,6 +164,7 @@ struct SealedSegment: Sendable {
             setStatus("⌘⇧9 注册失败，可能已被其他应用占用；仍可从菜单开始。")
             showToast("快捷键 ⌘⇧9 被占用，可从菜单栏启动", symbol: "exclamationmark.triangle")
         }
+        _ = RegisterEventHotKey(UInt32(kVK_ANSI_R), UInt32(cmdKey | shiftKey), EventHotKeyID(signature:0x4C534352,id:4), GetApplicationEventTarget(), 0, &repeatHotKey)
         buildStatusMenu()
         show()
     }

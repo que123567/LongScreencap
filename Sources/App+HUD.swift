@@ -1,10 +1,71 @@
 import Cocoa
 
-// 截图期间的浮动进度与缩略图。
+// 截图期间的浮动进度、缩略图与不入镜选区边框浮层。
 // Floating progress HUD shown during capture. It must never steal key status
 // from the target app, so it stays clickable without activating this app.
 final class HUDWindow: NSPanel {
     override var canBecomeKey: Bool { false }
+}
+
+/// 采集期间贴在目标选区外缘的呼吸边框视图（鼠标完全穿透，且窗口独立采集永不入镜）。
+final class CaptureBorderView: NSView {
+    enum Style { case auto, manual, paused, warning(String) }
+
+    var style: Style = .auto {
+        didSet { needsDisplay = true }
+    }
+    var innerInset: CGFloat = 24
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: innerInset, dy: innerInset)
+        guard rect.width > 10, rect.height > 10 else { return }
+
+        let color: NSColor
+        let badgeText: String
+        switch style {
+        case .auto:
+            color = .systemGreen
+            badgeText = "● 自动采集中"
+        case .manual:
+            color = .systemBlue
+            badgeText = "● 手动采集中"
+        case .paused:
+            color = .systemOrange
+            badgeText = "⏸ 已暂停 · 切回目标窗口继续"
+        case .warning(let msg):
+            color = .systemOrange
+            badgeText = "⚠ \(msg)"
+        }
+
+        let outerGlow = NSBezierPath(roundedRect: rect.insetBy(dx: -2, dy: -2), xRadius: 4, yRadius: 4)
+        color.withAlphaComponent(0.22).setStroke()
+        outerGlow.lineWidth = 4
+        outerGlow.stroke()
+
+        let path = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
+        let dash: [CGFloat] = [7, 4]
+        path.setLineDash(dash, count: 2, phase: 0)
+        color.setStroke()
+        path.lineWidth = 1.8
+        path.stroke()
+
+        // 顶部迷你状态徽章，放在选区正上方外缘
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let ns = badgeText as NSString
+        let ts = ns.size(withAttributes: attrs)
+        let bw = min(rect.width, ts.width + 12)
+        let bh = ts.height + 4
+        let bx = rect.minX
+        let by = min(bounds.maxY - bh - 2, rect.maxY + 4)
+        let badgeRect = NSRect(x: bx, y: by, width: bw, height: bh)
+        let bg = NSBezierPath(roundedRect: badgeRect, xRadius: 5, yRadius: 5)
+        color.withAlphaComponent(0.92).setFill()
+        bg.fill()
+        ns.draw(in: NSRect(x: badgeRect.minX + 6, y: badgeRect.minY + 2, width: bw - 12, height: ts.height), withAttributes: attrs)
+    }
 }
 
 // 防止长图缩略图后台渲染堆积，并缓存已提交片段的 250px 宽轻量缩略条带，避免 O(N²) 反复重缩原图。
@@ -118,14 +179,55 @@ extension App {
         return NSPoint(x: x, y: y)
     }
 
+    func showCaptureBorder() {
+        hideCaptureBorder()
+        let sel = captureSelectionScreenRect
+        guard !sel.isEmpty else { return }
+        let pad: CGFloat = 24
+        let frame = sel.insetBy(dx: -pad, dy: -pad)
+        let panel = HUDWindow(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.ignoresMouseEvents = true
+        panel.hasShadow = false
+
+        let view = CaptureBorderView(frame: NSRect(origin: .zero, size: frame.size))
+        view.innerInset = pad
+        view.style = sessionAutomatic ? .auto : .manual
+        panel.contentView = view
+        panel.orderFrontRegardless()
+        captureBorderWindow = panel
+        captureBorderView = view
+    }
+
+    func hideCaptureBorder() {
+        captureBorderWindow?.orderOut(nil)
+        captureBorderWindow = nil
+        captureBorderView = nil
+    }
+
+    func updateCaptureBorderWarning(_ warning: String?) {
+        guard let view = captureBorderView else { return }
+        if let warning {
+            view.style = .warning(warning)
+        } else {
+            view.style = sessionAutomatic ? .auto : .manual
+        }
+    }
+
     func updateHUDModeAppearance(paused: Bool = false) {
         let dotColor: NSColor
         if paused {
             dotColor = .systemOrange
+            captureBorderView?.style = .paused
         } else if sessionAutomatic {
             dotColor = .systemGreen
+            captureBorderView?.style = .auto
         } else {
             dotColor = .systemBlue
+            captureBorderView?.style = .manual
         }
         hudDot?.layer?.backgroundColor = dotColor.cgColor
         hudModeBadge?.stringValue = paused ? "已暂停" : (sessionAutomatic ? "自动" : "手动")
@@ -148,7 +250,7 @@ extension App {
         panel.isOpaque = false
         panel.hasShadow = true
 
-        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let effect = AdaptiveEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         effect.autoresizingMask = [.width, .height]
         effect.material = .hudWindow
         effect.blendingMode = .behindWindow
@@ -156,8 +258,8 @@ extension App {
         effect.wantsLayer = true
         effect.layer?.cornerRadius = 14
         effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 0.5
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        effect.layer?.borderWidth = 1
+        effect.updateAdaptiveBorder()
         panel.contentView = effect
 
         let stack = NSStackView()
@@ -266,19 +368,22 @@ extension App {
         buttons.setContentHuggingPriority(.defaultHigh, for: .vertical)
         buttons.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        let stopBtn = NSButton(title: "停止并预览 (Esc)", target: self, action: #selector(finish))
+        let stopBtn = NSButton(title: "完成并预览 (Esc)", target: self, action: #selector(finish))
         stopBtn.bezelStyle = .rounded
         stopBtn.bezelColor = .controlAccentColor
         stopBtn.toolTip = "停止截取并弹出预览（快捷键：Esc 或 ⌘⇧X）"
+        stopBtn.setAccessibilityLabel("完成截取并打开预览")
         stopBtn.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let manualBtn = NSButton(title: "转手动", target: self, action: #selector(switchToManualDuringCapture))
         manualBtn.bezelStyle = .rounded
         manualBtn.toolTip = "中途切换为手动滚动，不改变下次默认设置"
+        manualBtn.setAccessibilityLabel("切换为手动滚动")
         hudManualButton = manualBtn
 
         let discardBtn = NSButton(title: "放弃", target: self, action: #selector(discard))
         discardBtn.bezelStyle = .rounded
+        discardBtn.setAccessibilityLabel("放弃当前截图")
 
         buttons.addArrangedSubview(stopBtn)
         buttons.addArrangedSubview(manualBtn)
@@ -293,9 +398,11 @@ extension App {
         panel.setFrameOrigin(hudOrigin(width: width, height: height))
         panel.orderFrontRegardless()
         hud = panel
+        showCaptureBorder()
     }
 
     func hideHUD() {
+        hideCaptureBorder()
         hud?.orderOut(nil); hud = nil
         hudStatus = nil; hudProgress = nil; hudThumb = nil; hudPlaceholder = nil
         hudButtons = nil; hudThumbHeight = nil
