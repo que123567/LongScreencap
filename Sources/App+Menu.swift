@@ -20,26 +20,73 @@ final class AdaptiveEffectView: NSVisualEffectView {
     }
 }
 
+/// 菜单内嵌轻底分组卡片：随系统深浅色自动刷新背景与描边，明确参数从属关系。
+private final class MenuCardView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 1
+        updateAppearanceColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearanceColors()
+    }
+
+    private func updateAppearanceColors() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        layer?.backgroundColor = (isDark
+            ? NSColor.white.withAlphaComponent(0.07)
+            : NSColor.black.withAlphaComponent(0.045)).cgColor
+        layer?.borderColor = (isDark
+            ? NSColor.white.withAlphaComponent(0.11)
+            : NSColor.black.withAlphaComponent(0.07)).cgColor
+    }
+}
+
 enum PermissionGuideKind {
     case accessibility
     case screenCapture
 }
 
+private struct ScrollPacePreset {
+    let title: String
+    let percent: Int
+    let hint: String
+}
+
+private let scrollPacePresets: [ScrollPacePreset] = [
+    ScrollPacePreset(title: "稳妥", percent: 25, hint: "步长 25% · 复杂网页 / 动态聊天防错位"),
+    ScrollPacePreset(title: "标准", percent: 50, hint: "步长 50% · 日常网页与长文档推荐"),
+    ScrollPacePreset(title: "快速", percent: 85, hint: "步长 85% · 纯静态长文章更快扫完")
+]
+
 // 菜单、持久化设置、单色图标、可交互 Toast 与权限引导卡片。
 extension App {
-    @objc func changeDistance() {
+    private var currentScrollPaceIndex: Int {
+        if scrollFraction <= 0.375 { return 0 }
+        if scrollFraction <= 0.675 { return 1 }
+        return 2
+    }
+
+    @objc func changeScrollPace(_ sender: NSSegmentedControl) {
         guard automatic && !capturing && !selecting && !stopping else { return }
-        let percent = (distanceSlider.doubleValue / 5).rounded() * 5
-        distanceSlider.doubleValue = percent
-        scrollFraction = percent / 100
-        UserDefaults.standard.set(percent, forKey: "scrollDistancePercent")
-        distanceLabel.stringValue = "\(Int(percent))%"
+        let idx = min(max(0, sender.selectedSegment), scrollPacePresets.count - 1)
+        let preset = scrollPacePresets[idx]
+        scrollFraction = Double(preset.percent) / 100.0
+        UserDefaults.standard.set(Double(preset.percent), forKey: "scrollDistancePercent")
+        paceValueLabel?.stringValue = "\(preset.title) · \(preset.percent)%"
+        paceHintLabel?.stringValue = preset.hint
     }
 
     @objc func changeMode(_ sender: NSMenuItem) {
         guard !capturing && !selecting && !stopping else { return }
         automatic = sender.tag == 0
-        distanceSlider?.isEnabled = automatic && !capturing && !stopping
+        paceControl?.isEnabled = automatic && !capturing && !stopping
         UserDefaults.standard.set(!automatic, forKey: "manualScrolling")
         setStatus(automatic ? "自动滚动：匹配后继续，Esc 结束。" : "手动滚动：请向下滚动，每次保留重叠；停顿不会结束，Esc 保存。")
         buildStatusMenu()
@@ -415,80 +462,125 @@ extension App {
         let editable = !capturing && !selecting && !stopping
         menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "滚动方式"))
-        for (tag, spec) in [(0, ("自动滚动", "arrow.down.circle")), (1, ("手动滚动", "hand.draw"))] {
-            let entry = NSMenuItem(title: spec.0, action: #selector(changeMode(_:)), keyEquivalent: "")
-            entry.target = self; entry.tag = tag; entry.isEnabled = editable
-            entry.image = symbolImage(spec.1)
-            entry.state = (automatic == (tag == 0)) ? .on : .off
-            menu.addItem(entry)
-        }
+
+        paceContainerView = nil
+        paceControl = nil
+        paceValueLabel = nil
+        paceHintLabel = nil
+
+        let autoItem = NSMenuItem(title: "自动滚动", action: #selector(changeMode(_:)), keyEquivalent: "")
+        autoItem.target = self; autoItem.tag = 0; autoItem.isEnabled = editable
+        autoItem.image = symbolImage("arrow.down.circle")
+        autoItem.state = automatic ? .on : .off
+        menu.addItem(autoItem)
 
         if automatic {
-            let lead: CGFloat = 30
-            let trail: CGFloat = 20
-            distanceView = NSView(frame: NSRect(x: 0, y: 0, width: 266, height: 62))
-            distanceView.autoresizingMask = [.width]
+            let preset = scrollPacePresets[currentScrollPaceIndex]
+            let wrapper = NSView(frame: NSRect(x: 0, y: 0, width: 274, height: 76))
+            wrapper.autoresizingMask = [.width]
 
-            let titleField = NSTextField(labelWithString: "滚动步长")
-            titleField.font = .systemFont(ofSize: 12)
+            let card = MenuCardView(frame: .zero)
+            card.translatesAutoresizingMaskIntoConstraints = false
+            wrapper.addSubview(card)
+
+            let titleField = NSTextField(labelWithString: "滚动节奏")
+            titleField.font = .systemFont(ofSize: 11, weight: .medium)
             titleField.textColor = .secondaryLabelColor
             titleField.translatesAutoresizingMaskIntoConstraints = false
-            distanceView.addSubview(titleField)
+            card.addSubview(titleField)
 
-            distanceLabel = NSTextField(labelWithString: "\(Int(scrollFraction * 100))%")
-            distanceLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            distanceLabel.textColor = .labelColor
-            distanceLabel.alignment = .right
-            distanceLabel.translatesAutoresizingMaskIntoConstraints = false
-            distanceView.addSubview(distanceLabel)
+            let valueField = NSTextField(labelWithString: "\(preset.title) · \(preset.percent)%")
+            valueField.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            valueField.textColor = .labelColor
+            valueField.alignment = .right
+            valueField.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(valueField)
 
-            distanceSlider = NSSlider(value: scrollFraction * 100, minValue: 25, maxValue: 85, target: self, action: #selector(changeDistance))
-            distanceSlider.controlSize = .small
-            distanceSlider.numberOfTickMarks = 13
-            distanceSlider.allowsTickMarkValuesOnly = true
-            distanceSlider.isContinuous = true
-            distanceSlider.isEnabled = editable
-            distanceSlider.setAccessibilityLabel("每次滚动距离百分比")
-            distanceSlider.translatesAutoresizingMaskIntoConstraints = false
-            distanceView.addSubview(distanceSlider)
+            let seg = NSSegmentedControl(labels: scrollPacePresets.map(\.title), trackingMode: .selectOne, target: self, action: #selector(changeScrollPace(_:)))
+            seg.controlSize = .small
+            seg.segmentStyle = .rounded
+            seg.segmentDistribution = .fillEqually
+            seg.selectedSegment = currentScrollPaceIndex
+            seg.isEnabled = editable
+            seg.setAccessibilityLabel("自动滚动节奏档位")
+            seg.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(seg)
 
-            let hintRow = NSStackView()
-            hintRow.orientation = .horizontal
-            hintRow.distribution = .equalSpacing
-            hintRow.translatesAutoresizingMaskIntoConstraints = false
-            for text in ["更稳 25%", "推荐 50%", "更快 85%"] {
-                let lbl = NSTextField(labelWithString: text)
-                lbl.font = .systemFont(ofSize: 10)
-                lbl.textColor = .tertiaryLabelColor
-                hintRow.addArrangedSubview(lbl)
-            }
-            distanceView.addSubview(hintRow)
+            let hintField = NSTextField(labelWithString: preset.hint)
+            hintField.font = .systemFont(ofSize: 10.5)
+            hintField.textColor = .secondaryLabelColor
+            hintField.lineBreakMode = .byTruncatingTail
+            hintField.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(hintField)
 
             NSLayoutConstraint.activate([
-                titleField.leadingAnchor.constraint(equalTo: distanceView.leadingAnchor, constant: lead),
-                titleField.topAnchor.constraint(equalTo: distanceView.topAnchor, constant: 4),
-                distanceLabel.trailingAnchor.constraint(equalTo: distanceView.trailingAnchor, constant: -trail),
-                distanceLabel.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
-                distanceSlider.leadingAnchor.constraint(equalTo: distanceView.leadingAnchor, constant: lead),
-                distanceSlider.trailingAnchor.constraint(equalTo: distanceView.trailingAnchor, constant: -trail),
-                distanceSlider.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 4),
-                hintRow.leadingAnchor.constraint(equalTo: distanceView.leadingAnchor, constant: lead),
-                hintRow.trailingAnchor.constraint(equalTo: distanceView.trailingAnchor, constant: -trail),
-                hintRow.topAnchor.constraint(equalTo: distanceSlider.bottomAnchor, constant: 2),
+                card.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 26),
+                card.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -14),
+                card.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 2),
+                card.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -4),
+
+                titleField.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
+                titleField.topAnchor.constraint(equalTo: card.topAnchor, constant: 6),
+                valueField.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
+                valueField.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
+
+                seg.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 8),
+                seg.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8),
+                seg.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 5),
+
+                hintField.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
+                hintField.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
+                hintField.topAnchor.constraint(equalTo: seg.bottomAnchor, constant: 4),
             ])
 
-            let distance = NSMenuItem(); distance.view = distanceView; menu.addItem(distance)
+            paceContainerView = wrapper
+            paceControl = seg
+            paceValueLabel = valueField
+            paceHintLabel = hintField
+
+            let paceItem = NSMenuItem()
+            paceItem.view = wrapper
+            menu.addItem(paceItem)
         }
 
-        let rate = NSMenuItem(title: "采集帧率 · \(frameRate) fps", action: nil, keyEquivalent: "")
-        rate.image = symbolImage("gauge.medium")
-        let choices = NSMenu(); choices.autoenablesItems = false
-        for fps in [30, 60, 90, 120] {
-            let entry = NSMenuItem(title: "\(fps) 帧/秒", action: #selector(changeFrameRate(_:)), keyEquivalent: "")
-            entry.target = self; entry.tag = fps; entry.isEnabled = editable
-            entry.state = frameRate == fps ? .on : .off; choices.addItem(entry)
+        let manualItem = NSMenuItem(title: "手动滚动", action: #selector(changeMode(_:)), keyEquivalent: "")
+        manualItem.target = self; manualItem.tag = 1; manualItem.isEnabled = editable
+        manualItem.image = symbolImage("hand.draw")
+        manualItem.state = !automatic ? .on : .off
+        menu.addItem(manualItem)
+
+        if !automatic {
+            let wrapper = NSView(frame: NSRect(x: 0, y: 0, width: 274, height: 48))
+            wrapper.autoresizingMask = [.width]
+
+            let card = MenuCardView(frame: .zero)
+            card.translatesAutoresizingMaskIntoConstraints = false
+            wrapper.addSubview(card)
+
+            let hintField = NSTextField(wrappingLabelWithString: "框选后用滚轮或触控板慢慢下滑，适合飞书、Notion 等特殊容器。")
+            hintField.font = .systemFont(ofSize: 10.5)
+            hintField.textColor = .secondaryLabelColor
+            hintField.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(hintField)
+
+            NSLayoutConstraint.activate([
+                card.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 26),
+                card.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -14),
+                card.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 2),
+                card.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -4),
+                hintField.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
+                hintField.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
+                hintField.topAnchor.constraint(equalTo: card.topAnchor, constant: 6),
+                hintField.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -6),
+            ])
+
+            paceContainerView = wrapper
+            let manualHintItem = NSMenuItem()
+            manualHintItem.view = wrapper
+            menu.addItem(manualHintItem)
         }
-        rate.submenu = choices; menu.addItem(rate)
+
+        menu.addItem(.separator())
 
         let fmtItem = NSMenuItem(title: "保存格式 · \(exportFormat.menuLabel)", action: nil, keyEquivalent: "")
         fmtItem.image = symbolImage("photo")
@@ -505,6 +597,19 @@ extension App {
         }
         fmtItem.submenu = fmtMenu; menu.addItem(fmtItem)
 
+        let advancedItem = NSMenuItem(title: "高级选项 · \(frameRate) fps", action: nil, keyEquivalent: "")
+        advancedItem.image = symbolImage("slider.horizontal.3")
+        let advancedMenu = NSMenu(); advancedMenu.autoenablesItems = false
+        advancedMenu.addItem(NSMenuItem.sectionHeader(title: "采集帧率"))
+        for fps in [30, 60, 90, 120] {
+            let suffix = fps == 60 ? "（推荐）" : ""
+            let entry = NSMenuItem(title: "\(fps) 帧/秒\(suffix)", action: #selector(changeFrameRate(_:)), keyEquivalent: "")
+            entry.target = self; entry.tag = fps; entry.isEnabled = editable
+            entry.state = frameRate == fps ? .on : .off
+            advancedMenu.addItem(entry)
+        }
+        advancedItem.submenu = advancedMenu; menu.addItem(advancedItem)
+
         // 权限直达：只打开系统设置对应面板，绝不主动请求授权。
         if automatic && !AXIsProcessTrusted() {
             action("需要辅助功能权限 · 前往设置…", #selector(openAccessibilitySettings), symbol: "lock.shield")
@@ -513,10 +618,14 @@ extension App {
             action("需要屏幕录制权限 · 前往设置…", #selector(openScreenCaptureSettings), symbol: "lock.shield")
         }
 
-        menu.addItem(.separator())
-        let info = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        info.attributedTitle = menuStatusAttributed(statusText)
-        info.isEnabled = false; info.toolTip = statusText; statusInfo = info; menu.addItem(info)
+        // 仅在录制中展示实时状态行，空闲态不再残留一次性操作提示（改由 Toast 承接）。
+        statusInfo = nil
+        if capturing {
+            menu.addItem(.separator())
+            let info = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            info.attributedTitle = menuStatusAttributed(statusText)
+            info.isEnabled = false; info.toolTip = statusText; statusInfo = info; menu.addItem(info)
+        }
 
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出 LongScreencap", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")

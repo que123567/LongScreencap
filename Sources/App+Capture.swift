@@ -337,7 +337,7 @@ extension App {
         sessionAutomatic = automatic
         phase = .capturing; stopReason = ""
         Log.write("begin mode=\(sessionAutomatic ? "auto" : "manual") fps=\(frameRate) fraction=\(scrollFraction) crop=\(captureCrop)")
-        distanceSlider?.isEnabled = false
+        paceControl?.isEnabled = false
         buildStatusMenu()
         showHUD()
         registerStopHotkeys()
@@ -719,7 +719,7 @@ extension App {
             phase = .idle
             Log.write("capture ended reason=\"\(stopReason)\" segments=\(segmentCount) height=\(overallTotalHeight)")
             task = nil
-            distanceSlider?.isEnabled = automatic
+            paceControl?.isEnabled = automatic
             hideHUD()
             buildStatusMenu()
             if discardPending {

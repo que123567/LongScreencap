@@ -16,9 +16,13 @@ private weak var previewSegmentPrevBtn: NSButton?
 private weak var previewSegmentNextBtn: NSButton?
 private weak var previewSegmentLabel: NSTextField?
 private weak var previewSegmentContainer: NSView?
+private weak var previewDragChip: DragExportChip?
 private var previewToolbarDelegate: PreviewToolbarDelegate?
 private var previewLoadToken: UInt64 = 0
 private var previewTempDragURL: URL?
+private var previewTempDragVersion: UInt64 = 0
+private var previewTempDragCachedVersion: UInt64 = 0
+private var previewTempDragTask: Task<Void, Never>?
 
 /// 预览窗口原生快捷键支持（⌘C 复制、⌘S 保存、⌘Z 撤销打码、⌘+/⌘-/⌘0 缩放、←/→ 切段、Esc 暂存关闭）。
 private final class PreviewPanel: NSPanel {
@@ -330,37 +334,79 @@ final class PreviewCanvasView: NSView {
     }
 }
 
-/// 底栏原生「拖拽出图」芯片：直接拖进微信、飞书、Slack、Notion 或 Finder 即可发图。
+/// 2×3 拖拽抓手圆点视图，提供明确的“可抓起拖动”视觉暗示。
+private final class DragGripDotsView: NSView {
+    override var intrinsicContentSize: NSSize { NSSize(width: 8, height: 14) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.tertiaryLabelColor.setFill()
+        let dot: CGFloat = 2.0
+        let xs: [CGFloat] = [1.0, 5.0]
+        let ys: [CGFloat] = [2.0, 6.0, 10.0]
+        for x in xs {
+            for y in ys {
+                NSBezierPath(ovalIn: NSRect(x: x, y: y, width: dot, height: dot)).fill()
+            }
+        }
+    }
+}
+
+/// 底栏新版原生「拖到其他应用」拖拽手柄：带抓手圆点、实时长图迷你缩略图、小手光标与单击引导 Popover。
 final class DragExportChip: NSView, NSDraggingSource {
     var onPrepareDragFile: (() -> URL?)?
-    private let label = NSTextField(labelWithString: "拖拽出图")
+
+    private let borderLayer = CAShapeLayer()
+    private let thumbView = NSImageView()
+    private let label = NSTextField(labelWithString: "拖到其他应用")
+    private var thumbnailImage: NSImage?
+    private var isHovered = false
+    private var mouseDownPoint: NSPoint = .zero
+    private var didStartDrag = false
+    private var guidePopover: NSPopover?
+    private var guideDismissWork: DispatchWorkItem?
+    private var trackingAreaRef: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 7
-        layer?.borderWidth = 1
-        setAccessibilityLabel("拖拽长图到其他应用")
-        toolTip = "按住拖动到微信、飞书、Slack 或 Finder 直接发送"
+        layer?.cornerRadius = 8
+        setAccessibilityLabel("按住拖到其他应用发送长图")
+        toolTip = "按住不放，拖到微信、飞书、Notion 或桌面直接发图"
+
+        borderLayer.fillColor = NSColor.clear.cgColor
+        borderLayer.lineWidth = 1.25
+        layer?.addSublayer(borderLayer)
 
         let stack = NSStackView()
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 5
+        stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
-        if let sym = NSImage(systemSymbolName: "hand.point.up.left.and.text", accessibilityDescription: nil) {
-            let iv = NSImageView(image: sym)
-            iv.contentTintColor = .controlAccentColor
-            iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
-            stack.addArrangedSubview(iv)
-        }
+
+        let grip = DragGripDotsView(frame: .zero)
+        grip.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(grip)
+
+        thumbView.wantsLayer = true
+        thumbView.layer?.cornerRadius = 3
+        thumbView.layer?.masksToBounds = true
+        thumbView.layer?.borderWidth = 0.5
+        thumbView.imageScaling = .scaleProportionallyUpOrDown
+        thumbView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            thumbView.widthAnchor.constraint(equalToConstant: 16),
+            thumbView.heightAnchor.constraint(equalToConstant: 20),
+        ])
+        stack.addArrangedSubview(thumbView)
+
         label.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        label.textColor = .controlAccentColor
+        label.textColor = .labelColor
         stack.addArrangedSubview(label)
+
         addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             stack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
         ])
@@ -369,27 +415,189 @@ final class DragExportChip: NSView, NSDraggingSource {
 
     required init?(coder: NSCoder) { nil }
 
+    func updateThumbnail(_ image: NSImage?) {
+        thumbnailImage = image
+        thumbView.image = image
+        updateColors()
+    }
+
+    override func layout() {
+        super.layout()
+        borderLayer.frame = bounds
+        let insetRect = bounds.insetBy(dx: 0.75, dy: 0.75)
+        borderLayer.path = CGPath(roundedRect: insetRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let old = trackingAreaRef { removeTrackingArea(old) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateColors()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateColors()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateColors()
     }
 
     private func updateColors() {
-        layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
-        layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if isHovered {
+            layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.16 : 0.08).cgColor
+            borderLayer.strokeColor = NSColor.controlAccentColor.cgColor
+            borderLayer.lineDashPattern = nil
+        } else {
+            layer?.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.06)
+                : NSColor.controlBackgroundColor).cgColor
+            borderLayer.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor
+            borderLayer.lineDashPattern = [4, 3]
+        }
+        thumbView.layer?.backgroundColor = (thumbnailImage == nil
+            ? NSColor.controlAccentColor.withAlphaComponent(0.18)
+            : NSColor.clear).cgColor
+        thumbView.layer?.borderColor = (isDark
+            ? NSColor.white.withAlphaComponent(0.16)
+            : NSColor.black.withAlphaComponent(0.14)).cgColor
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownPoint = convert(event.locationInWindow, from: nil)
+        didStartDrag = false
+        NSCursor.closedHand.set()
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let url = onPrepareDragFile?() else { return }
+        guard !didStartDrag else { return }
+        let cur = convert(event.locationInWindow, from: nil)
+        if hypot(cur.x - mouseDownPoint.x, cur.y - mouseDownPoint.y) < 4 { return }
+
+        dismissGuidePopover()
+        didStartDrag = true
+        guard let url = onPrepareDragFile?() else {
+            didStartDrag = false
+            NSCursor.openHand.set()
+            return
+        }
         let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-        let img = NSWorkspace.shared.icon(forFile: url.path)
-        img.size = NSSize(width: 44, height: 44)
-        item.setDraggingFrame(NSRect(x: 0, y: 0, width: 44, height: 44), contents: img)
+        let preview = makeDragPreviewImage(fileName: url.lastPathComponent)
+        item.setDraggingFrame(NSRect(origin: .zero, size: preview.size), contents: preview)
         beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        NSCursor.openHand.set()
+        if !didStartDrag {
+            showGuidePopover()
+        }
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        didStartDrag = false
+        NSCursor.arrow.set()
+    }
+
+    private func showGuidePopover() {
+        dismissGuidePopover()
+        let vc = NSViewController()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 236, height: 64))
+
+        let title = NSTextField(labelWithString: "按住不放并向外拖动")
+        title.font = .systemFont(ofSize: 12, weight: .semibold)
+        title.textColor = .labelColor
+        title.translatesAutoresizingMaskIntoConstraints = false
+
+        let body = NSTextField(wrappingLabelWithString: "直接拖进微信、飞书、Notion 或桌面松手即可发图，无需先保存。")
+        body.font = .systemFont(ofSize: 11)
+        body.textColor = .secondaryLabelColor
+        body.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(title)
+        container.addSubview(body)
+        NSLayoutConstraint.activate([
+            title.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            title.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            title.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+            body.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            body.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            body.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4),
+            body.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -10),
+        ])
+        vc.view = container
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = vc
+        popover.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
+        guidePopover = popover
+
+        let work = DispatchWorkItem { [weak self] in self?.dismissGuidePopover() }
+        guideDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: work)
+    }
+
+    private func dismissGuidePopover() {
+        guideDismissWork?.cancel()
+        guideDismissWork = nil
+        guidePopover?.performClose(nil)
+        guidePopover = nil
+    }
+
+    /// 生成拖拽跟随卡片：迷你长图缩略图 + 文件名，视觉反馈远优于通用文件图标。
+    private func makeDragPreviewImage(fileName: String) -> NSImage {
+        let size = NSSize(width: 210, height: 38)
+        return NSImage(size: size, flipped: false) { rect in
+            let cardRect = rect.insetBy(dx: 1, dy: 1)
+            let bgPath = NSBezierPath(roundedRect: cardRect, xRadius: 9, yRadius: 9)
+            NSColor.windowBackgroundColor.withAlphaComponent(0.96).setFill()
+            bgPath.fill()
+            NSColor.controlAccentColor.setStroke()
+            bgPath.lineWidth = 1.5
+            bgPath.stroke()
+
+            let thumbRect = NSRect(x: 8, y: 6, width: 20, height: 26)
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(roundedRect: thumbRect, xRadius: 3, yRadius: 3).addClip()
+            if let thumb = self.thumbnailImage {
+                thumb.draw(in: thumbRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            } else {
+                NSColor.controlAccentColor.withAlphaComponent(0.25).setFill()
+                thumbRect.fill()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                .foregroundColor: NSColor.labelColor
+            ]
+            let displayName = fileName.count > 24 ? String(fileName.prefix(23)) + "…" : fileName
+            (displayName as NSString).draw(in: NSRect(x: 35, y: 11, width: 166, height: 16), withAttributes: attrs)
+            return true
+        }
     }
 }
 
@@ -760,7 +968,10 @@ extension App: NSWindowDelegate {
             scroll.translatesAutoresizingMaskIntoConstraints = false
 
             let canvas = PreviewCanvasView(frame: .zero)
-            canvas.onEditChanged = { [weak self] in self?.updatePreviewMetaLabels() }
+            canvas.onEditChanged = { [weak self] in
+                self?.updatePreviewMetaLabels()
+                self?.scheduleDragFilePrewarm()
+            }
             scroll.documentView = canvas
             content.addSubview(scroll)
 
@@ -873,6 +1084,7 @@ extension App: NSWindowDelegate {
             previewSegmentPrevBtn = prevBtn
             previewSegmentNextBtn = nextBtn
             previewSegmentLabel = segLabel
+            previewDragChip = dragChip
         }
 
         previewZoom = .fitWidth
@@ -909,6 +1121,7 @@ extension App: NSWindowDelegate {
         exportFormat = tag == 1 ? .png : (tag == 2 ? .pdf : .jpeg)
         UserDefaults.standard.set(exportFormat.rawValue, forKey: "exportFormat")
         updatePreviewSaveButtonTitle()
+        scheduleDragFilePrewarm()
         buildStatusMenu()
     }
 
@@ -935,6 +1148,7 @@ extension App: NSWindowDelegate {
     @objc private func undoMosaic() {
         previewCanvas?.undoLastMosaic()
         updatePreviewMetaLabels()
+        scheduleDragFilePrewarm()
     }
 
     private func applyPreviewImage(_ image: CGImage, at index: Int) {
@@ -947,6 +1161,16 @@ extension App: NSWindowDelegate {
         let topY = max(0, canvas.frame.maxY - scroll.contentView.bounds.height)
         scroll.contentView.scroll(to: NSPoint(x: 0, y: topY))
         scroll.reflectScrolledClipView(scroll.contentView)
+
+        previewDragChip?.updateThumbnail(makeChipThumbnail(from: image))
+        scheduleDragFilePrewarm()
+    }
+
+    /// 截取长图顶部区域生成轻量迷你缩略图，供底栏「拖到其他应用」手柄展示。
+    private func makeChipThumbnail(from image: CGImage) -> NSImage {
+        let cropH = min(image.height, max(1, Int(Double(image.width) * 1.25)))
+        let sub = image.cropping(to: CGRect(x: 0, y: 0, width: image.width, height: cropH)) ?? image
+        return NSImage(cgImage: sub, size: NSSize(width: 32, height: 40))
     }
 
     private func displayPreviewSegment(at index: Int) {
@@ -1066,10 +1290,15 @@ extension App: NSWindowDelegate {
         clearSealedSegments()
         stitcher.reset(); cachedStitchedImage = nil; previous = nil; totalHeight = 0; stopReason = ""
         lastCaptureSaved = false
+        previewTempDragTask?.cancel()
+        previewTempDragTask = nil
+        previewTempDragVersion &+= 1
+        previewTempDragCachedVersion = 0
         if let dragURL = previewTempDragURL {
             try? FileManager.default.removeItem(at: dragURL)
             previewTempDragURL = nil
         }
+        previewDragChip?.updateThumbnail(nil)
         previewCanvas?.cgImage = nil
         previewCanvas?.resetEdits()
         previewWindow?.orderOut(nil)
@@ -1092,8 +1321,44 @@ extension App: NSWindowDelegate {
         discard()
     }
 
-    /// 为原生「拖拽出图」实时准备临时图片文件（包含头尾裁剪与马赛克编辑结果）。
+    /// 后台防抖预编码拖拽临时文件，避免开始拖动瞬间阻塞主线程造成掉帧。
+    private func scheduleDragFilePrewarm() {
+        previewTempDragVersion &+= 1
+        let version = previewTempDragVersion
+        previewTempDragTask?.cancel()
+        guard let base = previewCanvas?.cgImage else { return }
+        let topR = previewCanvas?.topTrimRatio ?? 0
+        let botR = previewCanvas?.bottomTrimRatio ?? 0
+        let mos = previewCanvas?.mosaicRects ?? []
+        let fmt: ExportFormat = exportFormat == .pdf ? .jpeg : exportFormat
+
+        previewTempDragTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            guard let finalImg = renderEditedImage(base, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos) else { return }
+            let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LongScreencap \(formatter.string(from: Date())).\(fmt.fileExtension)")
+            guard encodeImage(finalImg, format: fmt, to: url) else { return }
+            await MainActor.run {
+                if version == previewTempDragVersion {
+                    if let old = previewTempDragURL, old != url { try? FileManager.default.removeItem(at: old) }
+                    previewTempDragURL = url
+                    previewTempDragCachedVersion = version
+                } else {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+    }
+
+    /// 为原生「拖到其他应用」返回临时图片文件：优先命中后台预编码缓存，零卡顿起拖。
     private func prepareTempDragFile() -> URL? {
+        if previewTempDragCachedVersion == previewTempDragVersion,
+           let cached = previewTempDragURL,
+           FileManager.default.fileExists(atPath: cached.path) {
+            return cached
+        }
         guard let base = previewCanvas?.cgImage ?? stitchImage() else { return nil }
         let topR = previewCanvas?.topTrimRatio ?? 0
         let botR = previewCanvas?.bottomTrimRatio ?? 0
@@ -1106,6 +1371,7 @@ extension App: NSWindowDelegate {
         guard encodeImage(finalImg, format: fmt, to: url) else { return nil }
         if let old = previewTempDragURL, old != url { try? FileManager.default.removeItem(at: old) }
         previewTempDragURL = url
+        previewTempDragCachedVersion = previewTempDragVersion
         return url
     }
 

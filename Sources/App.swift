@@ -54,7 +54,10 @@ struct SealedSegment: Sendable {
     var lastSelectionScreenID: CGDirectDisplayID?
     var frameRate = 60
     var exportFormat: ExportFormat = .jpeg
-    var distanceView: NSView!
+    var paceContainerView: NSView?
+    var paceControl: NSSegmentedControl?
+    var paceValueLabel: NSTextField?
+    var paceHintLabel: NSTextField?
     var hud: HUDWindow?
     var hudStatus: NSTextField!, hudProgress: NSTextField!, hudThumb: NSImageView!, hudPlaceholder: NSTextField!
     var hudDot: NSView?, hudModeBadge: NSTextField?, hudManualButton: NSButton?
@@ -72,8 +75,6 @@ struct SealedSegment: Sendable {
     var discardPending = false
     var lastCaptureSaved = false
     var lastThumb: Date?
-    var distanceSlider: NSSlider!
-    var distanceLabel: NSTextField!
     var scrollFraction = 0.50
     // 用户持久化的默认模式；单次截图降级手动只改 sessionAutomatic，不污染后续截图。
     var automatic = true
