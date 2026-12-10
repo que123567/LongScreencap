@@ -9,3 +9,11 @@
 
 # Xcode
 xcuserdata/
+
+# Local test samples, design prototypes & ad-hoc exports (keep private & out of git history)
+LocalTestSamples/
+designs/
+LongScreencap *.jpg
+LongScreencap *.jpeg
+LongScreencap *.png
+LongScreencap *.pdf
