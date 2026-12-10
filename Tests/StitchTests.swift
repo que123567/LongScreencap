@@ -714,3 +714,81 @@ do {
 
     print("PASS: inset-aware matching eliminates fixed-chrome false failures and detects animated bottom stall as stationary")
 }
+
+// 验证底部固定输入框上方存在缝隙 + 居中孤立悬浮「↓」圆钮（总高度超 320px）时：
+// 1. detectBottomOverlay 越过正文缝隙检出悬浮圆钮顶边；
+// 2. 多帧经 StitchAssembler 拼接后，中间帧的「↓」圆钮被彻底消除，被遮挡正文完整还原。
+do {
+    func chatWithFloatingButton(_ offset: Int, width: Int = 1200, height: Int = 1800, inputBarH: Int = 220, gap: Int = 28, btnSize: Int = 72) -> CGImage {
+        var bytes = [UInt8](repeating: 250, count: width * height * 4)
+        let barTop = height - inputBarH
+        let btnBottom = barTop - gap
+        let btnTop = btnBottom - btnSize
+        let btnCx = width / 2
+        let btnCy = (btnTop + btnBottom) / 2
+        let btnR2 = (btnSize / 2) * (btnSize / 2)
+
+        for y in 0..<height {
+            let docY = y + offset
+            for x in 0..<width {
+                let p = (y * width + x) * 4
+                if y >= barTop {
+                    // 底部输入框固定栏
+                    let v: UInt8 = (y < barTop + 4 || (y > barTop + 30 && y < height - 30 && x > 40 && x < width - 40)) ? 210 : 242
+                    bytes[p] = v; bytes[p + 1] = v; bytes[p + 2] = v; bytes[p + 3] = 255
+                } else {
+                    // 正文：绿色/深灰交替内容块
+                    let dx = x - btnCx
+                    let dy = y - btnCy
+                    if dx * dx + dy * dy <= btnR2 {
+                        // 居中悬浮「↓」白圆钮（带深灰圆边与中间箭头）
+                        let dist2 = dx * dx + dy * dy
+                        let isArrow = (abs(dx) <= 4 && abs(dy) <= 14) || (dy >= 4 && dy <= 14 && abs(dx) <= 14 - dy + 4)
+                        let isBorder = dist2 >= (btnSize / 2 - 4) * (btnSize / 2 - 4)
+                        let v: UInt8 = (isArrow || isBorder) ? 90 : 255
+                        bytes[p] = v; bytes[p + 1] = v; bytes[p + 2] = v; bytes[p + 3] = 255
+                    } else {
+                        var hash = UInt64(docY / 6 + 1) &* 6364136223846793005 &+ UInt64(x / 6 + 1) &* 1442695040888963407
+                        hash ^= hash >> 23
+                        let band = (docY / 120) % 2 == 0
+                        bytes[p] = band ? UInt8(80 + (hash & 63)) : UInt8(140 + (hash & 63))
+                        bytes[p + 1] = band ? UInt8(150 + ((hash >> 8) & 63)) : UInt8(100 + ((hash >> 8) & 63))
+                        bytes[p + 2] = UInt8(90 + ((hash >> 16) & 63))
+                        bytes[p + 3] = 255
+                    }
+                }
+            }
+        }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    }
+
+    let f0 = chatWithFloatingButton(0)
+    let f1 = chatWithFloatingButton(700)
+    let f2 = chatWithFloatingButton(1400)
+    let p0 = pixels(f0), p1 = pixels(f1), p2 = pixels(f2)
+
+    let det = detectBottomOverlay(p0, p1, height: 1800, shift: 700)
+    assert(det >= 320 && det <= 350, "detectBottomOverlay must include isolated floating button above input bar (>=320), got \(det)")
+
+    var asm = StitchAssembler()
+    asm.start(with: f0)
+    assert(asm.append(f1, shift: 700, detectedBottomInset: det))
+    assert(asm.append(f2, shift: 700, detectedBottomInset: detectBottomOverlay(p1, p2, height: 1800, shift: 700)))
+    let stitched = stitchParts(asm.allParts())!
+    assert(stitched.height == 3200, "Expected stitched height 3200, got \(stitched.height)")
+
+    // 检查原本第 0 帧「↓」圆钮所在的中心坐标 (x=600, y=1516) 在拼接后是否已被第 1 帧干净正文覆盖（不再是纯白/灰箭头）
+    let data = stitched.dataProvider!.data! as Data
+    let bpr = stitched.bytesPerRow
+    let checkY = 1800 - 220 - 28 - 36 // 第 0 帧圆钮正中心
+    let checkX = 600
+    let off = checkY * bpr + checkX * 4
+    let r = data[off], g = data[off + 1], b = data[off + 2]
+    assert(!(r == 255 && g == 255 && b == 255) && !(r == 90 && g == 90 && b == 90),
+           "Floating button pixel at (\(checkX), \(checkY)) should be replaced by clean scrolling body, got RGB(\(r),\(g),\(b))")
+
+    print("PASS: isolated floating button above bottom input bar detected and completely eliminated from stitched body")
+}

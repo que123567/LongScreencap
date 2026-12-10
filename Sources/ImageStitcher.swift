@@ -699,14 +699,15 @@ func appendFrame(_ image: CGImage, shift: Int, parts: inout [CGImage]) -> Bool {
 }
 
 /// 检测视口底部固定悬浮元素（如“回到底部”圆钮、底部输入框/浮层栏）占据的高度（像素行）。
-/// 从视口底边向上扫描：
-/// - 固定栏特征：像素原地不动（old[y,x] ≈ new[y,x]）且不随正文向上滚动（old[y,x] ≠ new[y-shift,x]）；
-/// - 滚动正文特征：像素原地有变化（old[y,x] ≠ new[y,x]）且随正文精确上移（old[y,x] ≈ new[y-shift,x]）。
-/// 一旦向上遇到连续 6 行滚动正文即立刻停止扫描，绝不跨过正文把表格竖线等误报为底部栏。
+/// 两阶段扫描：
+/// 1. 从视口底边向上扫出底部主固定栏（遇连续 6 行滚动正文即停，防跨正文误报表格竖线）；
+/// 2. 若已检出底部栏，在其顶边上方 96px 缝隙内继续探测“紧邻底栏的孤立悬浮按钮”（如聊天输入框上方的居中「↓」圆钮）：
+///    要求横向连续静态团块 ≥ 2 采样列、连续 ≥ 3 行、且具有封闭上边界（按钮自身高度 ≤ 110px），
+///    既能把遮挡文字的小圆钮纳入底部避让，又不会误伤贯穿正文的表格竖线。
 func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int) -> Int {
     guard shift > 0, shift < height, height > 48,
           old.count == new.count, old.count == height * sampleWidth * 4 else { return 0 }
-    let maxScan = min(height / 4, min(320, height - shift))
+    let maxScan = min(height / 3, min(440, height - shift))
     guard maxScan >= 8 else { return 0 }
     let minY = height - maxScan
     let rowStride = sampleWidth * 4
@@ -716,11 +717,13 @@ func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int
     old.withUnsafeBufferPointer { oldBuf in
         new.withUnsafeBufferPointer { newBuf in
             guard let o = oldBuf.baseAddress, let n = newBuf.baseAddress else { return }
-            var y = height - 1
-            while y >= minY {
+
+            func scanRow(_ y: Int, movedThreshold: Int) -> (overlayHits: Int, maxContiguousOverlay: Int, scrollHits: Int) {
                 let rowOff = y * rowStride
                 let movedOff = (y - shift) * rowStride
                 var overlayHits = 0
+                var curContig = 0
+                var maxContig = 0
                 var scrollHits = 0
                 for x in 4..<(sampleWidth - 4) {
                     let p = rowOff + x * 4
@@ -729,13 +732,25 @@ func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int
                                          max(abs(Int(o[p + 1]) - Int(n[p + 1])), abs(Int(o[p + 2]) - Int(n[p + 2]))))
                     let movedDiff = max(abs(Int(o[p]) - Int(n[mp])),
                                         max(abs(Int(o[p + 1]) - Int(n[mp + 1])), abs(Int(o[p + 2]) - Int(n[mp + 2]))))
-                    if staticDiff <= 6 && movedDiff >= 24 {
+                    if staticDiff <= 6 && movedDiff >= movedThreshold {
                         overlayHits += 1
-                    } else if staticDiff >= 20 && movedDiff <= 8 {
-                        scrollHits += 1
+                        curContig += 1
+                        if curContig > maxContig { maxContig = curContig }
+                    } else {
+                        curContig = 0
+                        if staticDiff >= 20 && movedDiff <= 8 {
+                            scrollHits += 1
+                        }
                     }
                 }
-                if overlayHits >= 2 {
+                return (overlayHits, maxContig, scrollHits)
+            }
+
+            // 阶段 1：扫描底部主固定栏（输入框 / 底部浮条 / 无底栏时的贴底悬浮钮）
+            var y = height - 1
+            while y >= minY {
+                let row = scanRow(y, movedThreshold: 24)
+                if row.overlayHits >= 2 {
                     overlayRun += 1
                     scrollBodyRun = 0
                     if overlayRun >= 3 {
@@ -743,7 +758,7 @@ func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int
                     }
                 } else {
                     overlayRun = 0
-                    if scrollHits >= 4 {
+                    if row.scrollHits >= 4 {
                         scrollBodyRun += 1
                         // 已扫到固定栏后遇到连续 6 行滚动正文即停止；
                         // 若尚未扫到固定栏，保留距底边 80px 的悬浮按钮边距窗口，超出后再遇连续正文即停。
@@ -756,6 +771,53 @@ func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int
                     }
                 }
                 y -= 1
+            }
+
+            // 阶段 2：在底部主固定栏上方有限缝隙内探测孤立悬浮小按钮（例如输入框上方的「↓ 回到最新」圆钮）
+            if let baseTop = topMostOverlayRow {
+                let maxGapAboveBar = 96
+                let maxButtonHeight = 110
+                let probeStopY = max(minY, baseTop - maxGapAboveBar - maxButtonHeight - 10)
+                var py = baseTop - 1
+                var clusterRun = 0
+                var clusterBottom: Int?
+                var clusterTop: Int?
+                var clearAboveRun = 0
+
+                while py >= probeStopY {
+                    let row = scanRow(py, movedThreshold: 20)
+                    if row.maxContiguousOverlay >= 2 {
+                        if clusterBottom == nil {
+                            // 仅接受紧邻底部栏上方 maxGapAboveBar 内的悬浮按钮
+                            if baseTop - py > maxGapAboveBar { break }
+                            clusterBottom = py
+                        }
+                        clusterRun += 1
+                        clearAboveRun = 0
+                        if clusterRun >= 3 {
+                            clusterTop = py
+                        }
+                        if let bot = clusterBottom, bot - py > maxButtonHeight {
+                            // 高度超出普通悬浮按钮上限，可能是贯穿正文的大块静态结构，放弃本次团块
+                            clusterTop = nil
+                            break
+                        }
+                    } else {
+                        if let top = clusterTop, let bot = clusterBottom {
+                            clearAboveRun += 1
+                            // 上方出现连续 6 行无静态团块，确认该按钮具有封闭上边界
+                            if clearAboveRun >= 6 && (bot - top) <= maxButtonHeight {
+                                topMostOverlayRow = top
+                                break
+                            }
+                        } else {
+                            clusterRun = 0
+                            clusterBottom = nil
+                            if baseTop - py > maxGapAboveBar { break }
+                        }
+                    }
+                    py -= 1
+                }
             }
         }
     }
@@ -861,7 +923,7 @@ struct StitchAssembler {
               let tail = tailImage, tail.width == image.width, tail.height == image.height else { return false }
         let defaultReserve = min(image.height / 4, 160)
         if detectedBottomInset > 0 {
-            bottomInset = max(bottomInset, min(detectedBottomInset, min(image.height / 4, 320)))
+            bottomInset = max(bottomInset, min(detectedBottomInset, min(image.height / 3, 440)))
         }
         if detectedTopInset > 0 {
             topInset = max(topInset, min(detectedTopInset, min(image.height / 5, 240)))
