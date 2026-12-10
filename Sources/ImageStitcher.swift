@@ -240,10 +240,15 @@ private func selectPeakCandidates(corr: [Float], energyA: [Float], energyB: [Flo
 
 /// 2 分区 1D 归一化互相关（基于 vDSP 实数 FFT），O(H log H) 单次 FFT 同时产出正向与反向候选峰。
 /// 正向滞后 +d 位于 IFFT 输出的 [d]，反向滞后 -r 位于循环卷积后半段 [N - r]，反向候选零额外 FFT 开销。
-private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, maxShift: Int, wantReverse: Bool) -> (forward: [Int], reverse: [Int]) {
+/// 传入已知的 `topInset` / `bottomInset` 时，仅在纯正文行区间计算相关性，避免顶/底固定栏污染峰值。
+private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, maxShift: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0) -> (forward: [Int], reverse: [Int]) {
+    let bodyH = height - topInset - bottomInset
+    let effMaxShift = min(maxShift, bodyH - max(24, bodyH / 20))
+    guard bodyH > 32, effMaxShift >= 1 else { return ([], []) }
+
     var n = 1
     var log2n: vDSP_Length = 0
-    while n < height * 2 {
+    while n < bodyH * 2 {
         n <<= 1
         log2n += 1
     }
@@ -254,7 +259,7 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
     let bands = 2
     let bandCols = (sampleWidth - 8) / bands // 44
     let invBand = Float(1.0 / Double((bandCols / 2) * 3))
-    ws.ensureCapacity(height: height, bands: bands, maxShift: maxShift)
+    ws.ensureCapacity(height: bodyH, bands: bands, maxShift: effMaxShift)
 
     var meanA0: Float = 0, meanA1: Float = 0
     var meanB0: Float = 0, meanB1: Float = 0
@@ -264,9 +269,10 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
             let sAPtr = sigABuf.baseAddress!
             let sBPtr = sigBBuf.baseAddress!
             let rowBytes = sampleWidth * 4
-            for y in 0..<height {
-                let aRow = old + y * rowBytes
-                let bRow = new + y * rowBytes
+            for y in 0..<bodyH {
+                let srcRow = (y + topInset) * rowBytes
+                let aRow = old + srcRow
+                let bRow = new + srcRow
 
                 var sA0 = 0, sB0 = 0
                 var x = 4
@@ -294,19 +300,19 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
                 }
                 let vA1 = Float(sA1) * invBand
                 let vB1 = Float(sB1) * invBand
-                sAPtr[height + y] = vA1
-                sBPtr[height + y] = vB1
+                sAPtr[bodyH + y] = vA1
+                sBPtr[bodyH + y] = vB1
                 meanA1 += vA1
                 meanB1 += vB1
             }
         }
     }
 
-    let invH = 1.0 / Float(height)
+    let invH = 1.0 / Float(bodyH)
     let meansA = [meanA0 * invH, meanA1 * invH]
     let meansB = [meanB0 * invH, meanB1 * invH]
 
-    let clearBytes = (maxShift + 1) * MemoryLayout<Float>.size
+    let clearBytes = (effMaxShift + 1) * MemoryLayout<Float>.size
     ws.corrFwd.withUnsafeMutableBytes { _ = memset($0.baseAddress!, 0, clearBytes) }
     ws.energyAFwd.withUnsafeMutableBytes { _ = memset($0.baseAddress!, 0, clearBytes) }
     ws.energyBFwd.withUnsafeMutableBytes { _ = memset($0.baseAddress!, 0, clearBytes) }
@@ -319,12 +325,12 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
     for band in 0..<bands {
         let mA = meansA[band]
         let mB = meansB[band]
-        let base = band * height
+        let base = band * bodyH
         var accA: Float = 0
         var accB: Float = 0
         ws.prefixA2[0] = 0
         ws.prefixB2[0] = 0
-        for y in 0..<height {
+        for y in 0..<bodyH {
             let va = ws.sigA[base + y] - mA
             let vb = ws.sigB[base + y] - mB
             ws.sigA[base + y] = va
@@ -335,13 +341,13 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
             ws.prefixB2[y + 1] = accB
         }
         if accA < 1e-3 || accB < 1e-3 { continue }
-        for d in 1...maxShift {
+        for d in 1...effMaxShift {
             ws.energyAFwd[d] += accA - ws.prefixA2[d]
-            ws.energyBFwd[d] += ws.prefixB2[height - d]
+            ws.energyBFwd[d] += ws.prefixB2[bodyH - d]
         }
         if wantReverse {
-            for r in 1...maxShift {
-                ws.energyARev[r] += ws.prefixA2[height - r]
+            for r in 1...effMaxShift {
+                ws.energyARev[r] += ws.prefixA2[bodyH - r]
                 ws.energyBRev[r] += accB - ws.prefixB2[r]
             }
         }
@@ -349,9 +355,9 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
         ws.padded.withUnsafeMutableBufferPointer { padBuf in
             let dst = padBuf.baseAddress!
             ws.sigA.withUnsafeBufferPointer { sA in
-                _ = memcpy(dst, sA.baseAddress! + base, height * MemoryLayout<Float>.size)
+                _ = memcpy(dst, sA.baseAddress! + base, bodyH * MemoryLayout<Float>.size)
             }
-            if height < n { memset(dst + height, 0, (n - height) * MemoryLayout<Float>.size) }
+            if bodyH < n { memset(dst + bodyH, 0, (n - bodyH) * MemoryLayout<Float>.size) }
             ws.aReal.withUnsafeMutableBufferPointer { ar in
                 ws.aImag.withUnsafeMutableBufferPointer { ai in
                     var splitA = DSPSplitComplex(realp: ar.baseAddress!, imagp: ai.baseAddress!)
@@ -363,9 +369,9 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
             }
 
             ws.sigB.withUnsafeBufferPointer { sB in
-                _ = memcpy(dst, sB.baseAddress! + base, height * MemoryLayout<Float>.size)
+                _ = memcpy(dst, sB.baseAddress! + base, bodyH * MemoryLayout<Float>.size)
             }
-            if height < n { memset(dst + height, 0, (n - height) * MemoryLayout<Float>.size) }
+            if bodyH < n { memset(dst + bodyH, 0, (n - bodyH) * MemoryLayout<Float>.size) }
             ws.bReal.withUnsafeMutableBufferPointer { br in
                 ws.bImag.withUnsafeMutableBufferPointer { bi in
                     var splitB = DSPSplitComplex(realp: br.baseAddress!, imagp: bi.baseAddress!)
@@ -398,36 +404,80 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
             }
 
             let scale = 0.5 / Float(n)
-            for d in 1...maxShift {
+            for d in 1...effMaxShift {
                 ws.corrFwd[d] += dst[d] * scale
             }
             if wantReverse {
-                for r in 1...maxShift {
+                for r in 1...effMaxShift {
                     ws.corrRev[r] += dst[n - r] * scale
                 }
             }
         }
     }
 
-    let fwd = selectPeakCandidates(corr: ws.corrFwd, energyA: ws.energyAFwd, energyB: ws.energyBFwd, maxShift: maxShift)
-    let rev = wantReverse ? selectPeakCandidates(corr: ws.corrRev, energyA: ws.energyARev, energyB: ws.energyBRev, maxShift: maxShift) : []
+    let fwd = selectPeakCandidates(corr: ws.corrFwd, energyA: ws.energyAFwd, energyB: ws.energyBFwd, maxShift: effMaxShift)
+    let rev = wantReverse ? selectPeakCandidates(corr: ws.corrRev, energyA: ws.energyARev, energyB: ws.energyBRev, maxShift: effMaxShift) : []
     return (fwd, rev)
 }
 
+/// 夹紧传入的顶/底固定栏高度，保证正文有效匹配区至少占视口 40% 且 ≥ 48px。
+private func clampedBodyInsets(height: Int, topInset: Int, bottomInset: Int) -> (top: Int, bottom: Int) {
+    let t = min(height / 3, max(0, topInset))
+    let b = min(height / 3, max(0, bottomInset))
+    if height - t - b >= max(48, height * 2 / 5) {
+        return (t, b)
+    }
+    return (0, 0)
+}
+
+/// 计算纯正文区（避开已知顶/底固定栏）的静止误差：
+/// - `raw`: 整段正文均值，用于快速零变化判定与相对误差比较；
+/// - `trimmed`: 90% 截尾均值，用于无匹配位移时容忍悬浮 `↓` 按钮淡出、光标/滚动条微动效等局部变化。
+private func stationaryErrors(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, topInset: Int, bottomInset: Int) -> (raw: Double, trimmed: Double) {
+    let startY = max(4, topInset)
+    let endY = height - max(4, bottomInset)
+    guard endY > startY else { return (0, 0) }
+    let span = endY - startY
+    let step = max(1, span / 100)
+    var errs: [Double] = []
+    errs.reserveCapacity(104)
+    var rawSum = 0.0
+    var r = startY
+    while r < endY {
+        let e = rowErrorPtr(o, r, n, r)
+        errs.append(e)
+        rawSum += e
+        r += step
+    }
+    guard !errs.isEmpty else { return (0, 0) }
+    let raw = rawSum / Double(errs.count)
+    if raw < 0.6 { return (raw, raw) }
+    errs.sort()
+    let trimCount = max(1, errs.count * 9 / 10)
+    var trimSum = 0.0
+    for i in 0..<trimCount { trimSum += errs[i] }
+    return (raw, trimSum / Double(trimCount))
+}
+
 /// 用给定候选列表在两帧之间做精确 90 分位截尾匹配与歧义守卫。
+/// 传入已知的 `topInset` / `bottomInset` 时，仅采样避开固定栏的纯正文重叠区，避免固定栏拉爆均值。
 /// 按需惰性计算行细节标记（仅计算实际采样行），避免扫描整帧所有行。
-private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, stationary: Double, candidates: [Int]) -> Int? {
+private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, stationary: Double, candidates: [Int], topInset: Int = 0, bottomInset: Int = 0) -> Int? {
     guard !candidates.isEmpty else { return nil }
     // -1: 未计算, 0: 无细节, 1: 有细节
     var detailCache = [Int8](repeating: -1, count: height)
     var errors: [Double] = []
     errors.reserveCapacity(128)
+    let minRow = max(4, topInset)
+    let bottomMargin = max(4, bottomInset)
 
     func score(_ d: Int) -> Double {
         errors.removeAll(keepingCapacity: true)
-        let rowStep = max(1, (height - d) / 90)
-        var row = 4
-        let limit = height - d - 4
+        let limit = height - d - bottomMargin
+        let span = limit - minRow
+        guard span >= 16 else { return .infinity }
+        let rowStep = max(1, span / 90)
+        var row = minRow
         while row < limit {
             var flag = detailCache[row]
             if flag < 0 {
@@ -469,70 +519,67 @@ private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UI
 }
 
 /// 单次 FFT 同时计算正向与（按需）反向位移：
-/// - `wantReverse == true` 时（手动模式）：零额外 FFT 开销产出双向结果；
-/// - `wantReverse == false` 时（自动模式）：仅在正向命中后才按需补算反向（或直接复算反向），用于周期内容消歧。
-func displacementPair(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: Bool) -> (forward: Int?, reverse: Int?) {
+/// - `wantReverse == true` 时（手动模式或回退探测）：零额外 FFT 开销产出双向结果；
+/// - `wantReverse == false` 时（自动模式正常步进）：仅在正向命中后按需补算反向用于周期内容消歧；
+/// - `topInset` / `bottomInset`：已知的顶/底固定栏高度，匹配与静止判定均避开固定栏区域。
+func displacementPair(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0) -> (forward: Int?, reverse: Int?) {
     guard height > 32, old.count == new.count, old.count == height * sampleWidth * 4 else { return (nil, nil) }
+    let (effTop, effBottom) = clampedBodyInsets(height: height, topInset: topInset, bottomInset: bottomInset)
     return old.withUnsafeBufferPointer { oldBuf in
         new.withUnsafeBufferPointer { newBuf in
             let o = oldBuf.baseAddress!
             let n = newBuf.baseAddress!
-            let step = max(1, height / 100)
-            var statSum = 0.0
-            var statCount = 0
-            var r = 4
-            while r < height - 4 {
-                statSum += rowErrorPtr(o, r, n, r)
-                statCount += 1
-                r += step
-            }
-            let stationary = statSum / Double(statCount)
-            if stationary < 0.6 { return (0, wantReverse ? 0 : nil) }
+            let stat = stationaryErrors(o, n, height: height, topInset: effTop, bottomInset: effBottom)
+            if stat.raw < 0.6 { return (0, wantReverse ? 0 : nil) }
 
             let maxShift = height - max(32, height / 20)
+            let fwd: Int?
+            var rev: Int?
             if maxShift <= 64 {
                 let all = Array(1...maxShift)
-                let fwd = evaluateCandidates(o, n, height: height, stationary: stationary, candidates: all)
-                let rev = (wantReverse || fwd != nil) ? evaluateCandidates(n, o, height: height, stationary: stationary, candidates: all) : nil
-                return (fwd, rev)
+                fwd = evaluateCandidates(o, n, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom)
+                let needRev = wantReverse || fwd != nil || stat.trimmed < 0.6
+                rev = needRev ? evaluateCandidates(n, o, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom) : nil
+            } else {
+                // 无论自动还是手动，单次 FFT 都顺便计算反向（仅多一次 O(H) 能量累加，远小于重做 FFT）。
+                let (fwdCands, revCands) = fftShortlistPair(o, n, height: height, maxShift: maxShift, wantReverse: true, topInset: effTop, bottomInset: effBottom)
+                fwd = evaluateCandidates(o, n, height: height, stationary: stat.raw, candidates: fwdCands, topInset: effTop, bottomInset: effBottom)
+                let needRev = wantReverse || fwd != nil || stat.trimmed < 0.6
+                rev = needRev ? evaluateCandidates(n, o, height: height, stationary: stat.raw, candidates: revCands, topInset: effTop, bottomInset: effBottom) : nil
             }
-
-            // 无论自动还是手动，单次 FFT 都顺便计算反向（仅多一次 O(H) 能量累加，远小于重做 FFT）。
-            let (fwdCands, revCands) = fftShortlistPair(o, n, height: height, maxShift: maxShift, wantReverse: true)
-            let fwd = evaluateCandidates(o, n, height: height, stationary: stationary, candidates: fwdCands)
-            let rev = (wantReverse || fwd != nil) ? evaluateCandidates(n, o, height: height, stationary: stationary, candidates: revCands) : nil
+            // 未命中任何正/反向真实滚动，但正文 90% 行完全静止（仅 ≤10% 局部区域有悬浮按钮淡出或微动效），判定为未滚动。
+            if fwd == nil && (rev == nil || rev == 0) && stat.trimmed < 0.6 {
+                return (0, wantReverse ? 0 : nil)
+            }
+            if !wantReverse && fwd == nil { rev = nil }
             return (fwd, rev)
         }
     }
 }
 
 /// 0 为未变化，nil 为无法可靠匹配；失败时不能跳过缺失内容继续追加。
-func displacement(_ old: [UInt8], _ new: [UInt8], height: Int) -> Int? {
+func displacement(_ old: [UInt8], _ new: [UInt8], height: Int, topInset: Int = 0, bottomInset: Int = 0) -> Int? {
     guard height > 32, old.count == new.count, old.count == height * sampleWidth * 4 else { return nil }
+    let (effTop, effBottom) = clampedBodyInsets(height: height, topInset: topInset, bottomInset: bottomInset)
     return old.withUnsafeBufferPointer { oldBuf in
         new.withUnsafeBufferPointer { newBuf in
             let o = oldBuf.baseAddress!
             let n = newBuf.baseAddress!
-            let step = max(1, height / 100)
-            var statSum = 0.0
-            var statCount = 0
-            var r = 4
-            while r < height - 4 {
-                statSum += rowErrorPtr(o, r, n, r)
-                statCount += 1
-                r += step
-            }
-            let stationary = statSum / Double(statCount)
-            if stationary < 0.6 { return 0 }
+            let stat = stationaryErrors(o, n, height: height, topInset: effTop, bottomInset: effBottom)
+            if stat.raw < 0.6 { return 0 }
 
             let maxShift = height - max(32, height / 20)
             let candidates: [Int]
             if maxShift <= 64 {
                 candidates = Array(1...maxShift)
             } else {
-                candidates = fftShortlistPair(o, n, height: height, maxShift: maxShift, wantReverse: false).forward
+                candidates = fftShortlistPair(o, n, height: height, maxShift: maxShift, wantReverse: false, topInset: effTop, bottomInset: effBottom).forward
             }
-            return evaluateCandidates(o, n, height: height, stationary: stationary, candidates: candidates)
+            if let fwd = evaluateCandidates(o, n, height: height, stationary: stat.raw, candidates: candidates, topInset: effTop, bottomInset: effBottom) {
+                return fwd
+            }
+            if stat.trimmed < 0.6 { return 0 }
+            return nil
         }
     }
 }

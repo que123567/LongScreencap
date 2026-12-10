@@ -635,3 +635,82 @@ do {
     assert(botDet >= 120 && botDet <= 140, "Vertical table lines in body must not inflate bottomInset, got \(botDet)")
     print("PASS: vertical table borders in scrolling body never inflate top/bottom overlay heights")
 }
+
+// 验证高占比顶/底固定栏 + 留白较多的聊天正文下，传入已知 topInset/bottomInset 后：
+// 1. 大步长正向滚动不再被固定栏拉爆 90 分位误差而误报 match failed；
+// 2. 反向滚动仍能准确返回 reverse 位移（供自动回退护栏识别回退过头）；
+// 3. 撞底静止时，即使底部输入框持续动效且正文内悬浮「↓」按钮淡出，也能稳稳判为 d=0 自动收尾；
+// 4. 真实小步长正向滚动或反向滚动不会被截尾静止兜底误吞为 0。
+do {
+    func chatPageFrame(_ offset: Int, height: Int = 1000, topH: Int = 44, bottomH: Int = 140,
+                       bottomAnimPhase: Int = 0, showScrollDownBtn: Bool = true) -> CGImage {
+        let width = 200
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let isTop = y < topH
+            let isBot = y >= height - bottomH
+            let docY = y + offset
+            let isBlankBand = (docY % 40) < 20 // 50% 留白行模拟聊天段落间距
+            for x in 0..<width {
+                let p = (y * width + x) * 4
+                if isTop {
+                    let v: UInt8 = (y >= 10 && y <= 34 && x > 14 && x < 186) ? 70 : 242
+                    bytes[p] = v; bytes[p + 1] = v; bytes[p + 2] = v
+                } else if isBot {
+                    let rel = y - (height - bottomH)
+                    // 底部输入框高对比边框与图标 + 随 phase 变化的微动效（模拟粒子/波浪/发光边）
+                    var base: Int = (rel < 10 || rel > bottomH - 22 || x < 24 || x > width - 24) ? 65 : 235
+                    if bottomAnimPhase != 0 && (rel < 30 || x > width - 60) {
+                        base = max(0, min(255, base + (bottomAnimPhase * 55) - 25))
+                    }
+                    let v = UInt8(base)
+                    bytes[p] = v; bytes[p + 1] = v; bytes[p + 2] = v
+                } else if showScrollDownBtn && y >= height - bottomH - 40 && y < height - bottomH - 8 && x >= 84 && x < 116 {
+                    // 悬浮「↓」圆形按钮（撞底后会淡出）
+                    bytes[p] = 75; bytes[p + 1] = 85; bytes[p + 2] = 95
+                } else if isBlankBand {
+                    bytes[p] = 248; bytes[p + 1] = 248; bytes[p + 2] = 248
+                } else {
+                    var hash = UInt64(docY + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+                    hash ^= hash >> 23
+                    let v = (x > 20 && x < 175) ? UInt8(40 + (hash & 180)) : 248
+                    bytes[p] = v; bytes[p + 1] = v; bytes[p + 2] = v
+                }
+            }
+        }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    }
+
+    let p0 = pixels(chatPageFrame(0))
+    let pBig = pixels(chatPageFrame(560))
+    // 排除已知顶/底固定栏后，大步长（56% 视口）依然精确命中 560，零假失配。
+    let fwdPair = displacementPair(p0, pBig, height: 1000, wantReverse: false, topInset: 44, bottomInset: 140)
+    assert(fwdPair.forward == 560, "Large shift with heavy top/bottom chrome must match when insets are provided, got \(String(describing: fwdPair))")
+
+    // 反向滚动时（例如回退过头）能准确报出 reverse=560、forward=nil。
+    let revPair = displacementPair(pBig, p0, height: 1000, wantReverse: true, topInset: 44, bottomInset: 140)
+    assert(revPair.forward == nil && revPair.reverse == 560,
+           "Reverse scroll with heavy chrome must report reverse=560, got \(String(describing: revPair))")
+
+    // 撞底静止：底部输入框动效变化 + 正文内悬浮「↓」按钮消失，仍稳定判为 d=0。
+    let pBot1 = pixels(chatPageFrame(2000, bottomAnimPhase: 0, showScrollDownBtn: true))
+    let pBot2 = pixels(chatPageFrame(2000, bottomAnimPhase: 1, showScrollDownBtn: false))
+    let botPair = displacementPair(pBot1, pBot2, height: 1000, wantReverse: true, topInset: 44, bottomInset: 140)
+    assert(botPair.forward == 0 && botPair.reverse == 0,
+           "Stationary bottom with animated input bar and fading floating button must return 0, got \(String(describing: botPair))")
+
+    // 真实小步长正向滚动（24px）与小步长反向滚动（80px）不能被截尾静止误吞为 0。
+    let pSmall = pixels(chatPageFrame(24, bottomAnimPhase: 1))
+    let smallFwd = displacementPair(p0, pSmall, height: 1000, wantReverse: false, topInset: 44, bottomInset: 140)
+    assert(smallFwd.forward == 24, "Small forward shift must still match 24, got \(String(describing: smallFwd))")
+
+    let pRevSmall = pixels(chatPageFrame(80))
+    let smallRev = displacementPair(pRevSmall, p0, height: 1000, wantReverse: true, topInset: 44, bottomInset: 140)
+    assert(smallRev.forward == nil && smallRev.reverse == 80,
+           "Small reverse shift must not be misclassified as stationary, got \(String(describing: smallRev))")
+
+    print("PASS: inset-aware matching eliminates fixed-chrome false failures and detects animated bottom stall as stationary")
+}
