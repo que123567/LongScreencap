@@ -45,11 +45,28 @@ if [[ -f .build-fingerprint && "$(cat .build-fingerprint)" == "$longshot_fingerp
     exit 0
 fi
 mkdir -p 'LongScreencap.app/Contents/MacOS'
-longshot_binary=$(mktemp /tmp/longshot-build.XXXXXX)
-trap 'rm -f "$longshot_binary"' EXIT
-swiftc Sources/*.swift -O -o "$longshot_binary" -framework Cocoa -framework ScreenCaptureKit -framework Accelerate -module-cache-path /tmp/long-screenshot-module-cache
-mv "$longshot_binary" 'LongScreencap.app/Contents/MacOS/LongScreenshot'
-cat > 'LongScreencap.app/Contents/Info.plist'  <<'PLIST'
+longshot_min_macos='14.0'
+longshot_build_dir=$(mktemp -d /tmp/longshot-build.XXXXXX)
+trap 'rm -rf "$longshot_build_dir"' EXIT
+# 并行编译 Apple Silicon (arm64) 与 Intel (x86_64)，各自使用独立模块缓存避免并发竞争。
+swiftc -target "arm64-apple-macos${longshot_min_macos}" Sources/*.swift -O \
+    -o "$longshot_build_dir/LongScreenshot-arm64" \
+    -framework Cocoa -framework ScreenCaptureKit -framework Accelerate \
+    -module-cache-path /tmp/long-screenshot-module-cache/arm64 &
+longshot_pid_arm64=$!
+swiftc -target "x86_64-apple-macos${longshot_min_macos}" Sources/*.swift -O \
+    -o "$longshot_build_dir/LongScreenshot-x86_64" \
+    -framework Cocoa -framework ScreenCaptureKit -framework Accelerate \
+    -module-cache-path /tmp/long-screenshot-module-cache/x86_64 &
+longshot_pid_x86_64=$!
+wait "$longshot_pid_arm64"
+wait "$longshot_pid_x86_64"
+lipo -create \
+    "$longshot_build_dir/LongScreenshot-arm64" \
+    "$longshot_build_dir/LongScreenshot-x86_64" \
+    -output "$longshot_build_dir/LongScreenshot"
+mv "$longshot_build_dir/LongScreenshot" 'LongScreencap.app/Contents/MacOS/LongScreenshot'
+cat > 'LongScreencap.app/Contents/Info.plist'  <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -61,7 +78,7 @@ cat > 'LongScreencap.app/Contents/Info.plist'  <<'PLIST'
 <key>LSUIElement</key><true/>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSMinimumSystemVersion</key><string>${longshot_min_macos}</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
