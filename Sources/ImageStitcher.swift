@@ -459,10 +459,16 @@ private func stationaryErrors(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt
     return (raw, trimSum / Double(trimCount))
 }
 
-/// 用给定候选列表在两帧之间做精确 90 分位截尾匹配与歧义守卫。
+private struct MatchCandidateResult {
+    let shift: Int
+    let score: Double
+    let overlap: Int
+}
+
+/// 用给定候选列表在两帧之间做精确截尾匹配与歧义守卫，返回命中的位移、得分与正文重叠高度。
 /// 传入已知的 `topInset` / `bottomInset` 时，仅采样避开固定栏的纯正文重叠区，避免固定栏拉爆均值。
 /// 按需惰性计算行细节标记（仅计算实际采样行），避免扫描整帧所有行。
-private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, stationary: Double, candidates: [Int], topInset: Int = 0, bottomInset: Int = 0) -> Int? {
+private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, stationary: Double, candidates: [Int], topInset: Int = 0, bottomInset: Int = 0) -> MatchCandidateResult? {
     guard !candidates.isEmpty else { return nil }
     // -1: 未计算, 0: 无细节, 1: 有细节
     var detailCache = [Int8](repeating: -1, count: height)
@@ -490,11 +496,33 @@ private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UI
             row += rowStep
         }
         guard errors.count >= 8 else { return .infinity }
+        let nErr = errors.count
+        // 先保留按行顺序排列的副本前，检查顶/底连续 ≤30% 边缘突发悬浮遮挡（稀疏留白页滤掉空白行后，
+        // 物理 10%~15% 高的满纹理悬浮条在有效纹理行中占比可达 20%~28%）。
+        // 仅当其余连续 70%（≥16 行）正文几乎像素级吻合（均值 < 1.5）时才启用，绝不误放周期性分散标记行。
+        var edgeTrimMean = Double.infinity
+        if nErr >= 24 {
+            let keep = max(16, nErr * 7 / 10)
+            var headSum = 0.0
+            for i in 0..<keep { headSum += errors[i] }
+            let mHead = headSum / Double(keep)
+            var tailSum = 0.0
+            for i in (nErr - keep)..<nErr { tailSum += errors[i] }
+            let mTail = tailSum / Double(keep)
+            let bestEdge = min(mHead, mTail)
+            if bestEdge < 1.5 {
+                edgeTrimMean = bestEdge
+            }
+        }
         errors.sort()
-        let count = max(8, errors.count * 9 / 10)
-        var sum = 0.0
-        for i in 0..<count { sum += errors[i] }
-        return sum / Double(count)
+        let count90 = max(8, nErr * 9 / 10)
+        var sum90 = 0.0
+        for i in 0..<count90 { sum90 += errors[i] }
+        let mean90 = sum90 / Double(count90)
+        if mean90 >= 5.0 && edgeTrimMean < 1.5 {
+            return edgeTrimMean
+        }
+        return mean90
     }
 
     var bestD = 0
@@ -515,7 +543,12 @@ private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UI
         if s < alternative { alternative = s }
     }
     guard alternative > bestScore + 0.6 else { return nil } // Repeated patterns have no unique seam.
-    return bestD
+    let overlap = max(0, (height - bestD - bottomMargin) - minRow)
+    return MatchCandidateResult(shift: bestD, score: bestScore, overlap: overlap)
+}
+
+private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, stationary: Double, candidates: [Int], topInset: Int = 0, bottomInset: Int = 0) -> Int? {
+    evaluateCandidatesDetailed(o, n, height: height, stationary: stationary, candidates: candidates, topInset: topInset, bottomInset: bottomInset)?.shift
 }
 
 /// 单次 FFT 同时计算正向与（按需）反向位移：
@@ -525,6 +558,7 @@ private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UI
 func displacementPair(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0) -> (forward: Int?, reverse: Int?) {
     guard height > 32, old.count == new.count, old.count == height * sampleWidth * 4 else { return (nil, nil) }
     let (effTop, effBottom) = clampedBodyInsets(height: height, topInset: topInset, bottomInset: bottomInset)
+    let bodyH = max(1, height - effTop - effBottom)
     return old.withUnsafeBufferPointer { oldBuf in
         new.withUnsafeBufferPointer { newBuf in
             let o = oldBuf.baseAddress!
@@ -533,22 +567,36 @@ func displacementPair(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: 
             if stat.raw < 0.6 { return (0, wantReverse ? 0 : nil) }
 
             let maxShift = height - max(32, height / 20)
-            let fwd: Int?
-            var rev: Int?
+            let fwdHit: MatchCandidateResult?
+            var revHit: MatchCandidateResult?
             if maxShift <= 64 {
                 let all = Array(1...maxShift)
-                fwd = evaluateCandidates(o, n, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom)
-                let needRev = wantReverse || fwd != nil || stat.trimmed < 0.6
-                rev = needRev ? evaluateCandidates(n, o, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom) : nil
+                fwdHit = evaluateCandidatesDetailed(o, n, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom)
+                let needRev = wantReverse || fwdHit != nil || stat.trimmed < 0.6
+                revHit = needRev ? evaluateCandidatesDetailed(n, o, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom) : nil
             } else {
                 // 无论自动还是手动，单次 FFT 都顺便计算反向（仅多一次 O(H) 能量累加，远小于重做 FFT）。
                 let (fwdCands, revCands) = fftShortlistPair(o, n, height: height, maxShift: maxShift, wantReverse: true, topInset: effTop, bottomInset: effBottom)
-                fwd = evaluateCandidates(o, n, height: height, stationary: stat.raw, candidates: fwdCands, topInset: effTop, bottomInset: effBottom)
-                let needRev = wantReverse || fwd != nil || stat.trimmed < 0.6
-                rev = needRev ? evaluateCandidates(n, o, height: height, stationary: stat.raw, candidates: revCands, topInset: effTop, bottomInset: effBottom) : nil
+                fwdHit = evaluateCandidatesDetailed(o, n, height: height, stationary: stat.raw, candidates: fwdCands, topInset: effTop, bottomInset: effBottom)
+                let needRev = wantReverse || fwdHit != nil || stat.trimmed < 0.6
+                revHit = needRev ? evaluateCandidatesDetailed(n, o, height: height, stationary: stat.raw, candidates: revCands, topInset: effTop, bottomInset: effBottom) : nil
             }
-            // 未命中任何正/反向真实滚动，但正文 90% 行完全静止（仅 ≤10% 局部区域有悬浮按钮淡出或微动效），判定为未滚动。
-            if fwd == nil && (rev == nil || rev == 0) && stat.trimmed < 0.6 {
+
+            // 正反向同时命中时的非对称消歧：
+            // 真正的周期内容在正反方向上重叠区与误差旗鼓相当；若正向覆盖大片正文（≥1/3 且 ≥反向 2 倍）
+            // 或正向近乎零误差而反向明显粗糙，则反向属于代码块/表格窄边角偶发误匹配，不应否决正向。
+            if let f = fwdHit, let r = revHit {
+                let overlapDominates = f.overlap >= r.overlap * 2 && f.overlap >= bodyH / 3 && f.score <= r.score + 0.5
+                let qualityDominates = f.score < 1.0 && r.score > f.score * 3.0 + 1.0 && f.overlap >= r.overlap
+                if overlapDominates || qualityDominates {
+                    revHit = nil
+                }
+            }
+
+            let fwd = fwdHit?.shift
+            var rev = revHit?.shift
+            // 未命中正向真实滚动且正文 90% 行完全静止（仅 ≤10% 局部区域有悬浮按钮淡出或 1–8px 触底微抖动），判定为未滚动。
+            if fwd == nil && stat.trimmed < 0.6 && (rev == nil || rev! <= 8) {
                 return (0, wantReverse ? 0 : nil)
             }
             if !wantReverse && fwd == nil { rev = nil }

@@ -792,3 +792,153 @@ do {
 
     print("PASS: isolated floating button above bottom input bar detected and completely eliminated from stitched body")
 }
+
+// 回归测试 1（对应 2026-12-11 日志 height=21381/25061）：
+// 代码块/表格场景中，正向大重叠精准匹配（~49% 正文）时，帧顶与帧底极窄区域（~180px，约 11% 正文）
+// 碰巧存在相同浅灰卡片/代码边框导致反向也能在极窄区间匹配，绝不能把正向误判为周期冲突。
+do {
+    let h = 1800
+    let bottomInset = 230
+    let bodyH = h - bottomInset // 1570
+    let shift = 800             // 正向重叠 770px (49%)
+    let edgeBlock = 180         // 伪反向重叠 180px (11.5%)
+
+    func makeRow(_ seed: Int) -> [UInt8] {
+        var row = [UInt8](repeating: 255, count: sampleWidth * 4)
+        for x in 0..<sampleWidth {
+            var hash = UInt64(seed + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+            hash ^= hash >> 23
+            row[x * 4] = UInt8(60 + (hash & 127))
+            row[x * 4 + 1] = UInt8(60 + ((hash >> 8) & 127))
+            row[x * 4 + 2] = UInt8(60 + ((hash >> 16) & 127))
+            row[x * 4 + 3] = 255
+        }
+        return row
+    }
+
+    var docRows: [[UInt8]] = (0..<(h + shift + 200)).map { makeRow($0) }
+    // 让第 0 帧顶部 edgeBlock 行与第 1 帧底部正文 edgeBlock 行完全一致（模拟两个相同的 bash 代码块边框）
+    for i in 0..<edgeBlock {
+        docRows[shift + bodyH - edgeBlock + i] = docRows[i]
+    }
+    let barRow = makeRow(99999)
+    func frameData(_ offset: Int) -> [UInt8] {
+        var out = [UInt8]()
+        out.reserveCapacity(h * sampleWidth * 4)
+        for y in 0..<h {
+            out.append(contentsOf: y >= bodyH ? barRow : docRows[offset + y])
+        }
+        return out
+    }
+
+    let p0 = frameData(0)
+    let p1 = frameData(shift)
+    let pair = displacementPair(p0, p1, height: h, wantReverse: false, topInset: 0, bottomInset: bottomInset)
+    assert(pair.forward == shift && pair.reverse == nil,
+           "Dominant forward match (overlap 770px) must not be vetoed by narrow edge reverse match (180px), got \(String(describing: pair))")
+    print("PASS: narrow edge false-reverse match no longer vetoes dominant forward displacement")
+}
+
+// 回归测试 2（对应 2026-12-11 日志 height=9985）：
+// 稀疏留白对话页中，单步滚动 50% 时若重叠区底部突发局部悬浮遮挡（覆盖约 15%~18% 有效纹理行），
+// 双层截尾仍能像素级精准命中真实位移；同时完全不相关的两帧仍被严格拒绝。
+do {
+    let h = 1800
+    let bottomInset = 230
+    let bodyH = h - bottomInset
+    let shift = 900 // 正文重叠 670px
+
+    let blankRow = [UInt8](repeating: 248, count: sampleWidth * 4)
+    func textRow(_ seed: Int) -> [UInt8] {
+        var row = [UInt8](repeating: 248, count: sampleWidth * 4)
+        // 每行模拟不同长度与缩进的真实文本/气泡，避免行均值退化为严格周期方波。
+        let lineSeed = UInt64(seed / 6 + 1) &* 6364136223846793005
+        let startCol = 10 + Int((lineSeed >> 16) % 18)
+        let spanCols = 14 + Int((lineSeed >> 24) % 52)
+        let endCol = min(sampleWidth - 8, startCol + spanCols)
+        for x in startCol..<endCol {
+            var hash = UInt64(seed + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+            hash ^= hash >> 23
+            if (hash & 3) != 0 {
+                row[x * 4] = UInt8(40 + (hash & 63))
+                row[x * 4 + 1] = UInt8(50 + ((hash >> 8) & 63))
+                row[x * 4 + 2] = UInt8(60 + ((hash >> 16) & 63))
+            }
+            row[x * 4 + 3] = 255
+        }
+        return row
+    }
+
+    // 约一半行为留白、一半行为正文文字（模拟聊天气泡与大段留白）
+    let docRows: [[UInt8]] = (0..<(h + shift + 3000)).map { y in
+        ((y / 24) % 2 == 0) ? textRow(y) : blankRow
+    }
+    let barRow = textRow(88888)
+    let popupRow = textRow(77777)
+
+    func sparseFrame(_ offset: Int, popupHeight: Int = 0) -> [UInt8] {
+        var out = [UInt8]()
+        out.reserveCapacity(h * sampleWidth * 4)
+        let popupStart = bodyH - shift - popupHeight // 落在重叠区底部，直接遮住部分有效纹理行
+        for y in 0..<h {
+            if y >= bodyH {
+                out.append(contentsOf: barRow)
+            } else if popupHeight > 0 && y >= popupStart && y < bodyH - shift {
+                out.append(contentsOf: popupRow)
+            } else {
+                out.append(contentsOf: docRows[offset + y])
+            }
+        }
+        return out
+    }
+
+    let p0 = sparseFrame(0, popupHeight: 0)
+    let p1 = sparseFrame(shift, popupHeight: 100) // ~15% 重叠区被突发悬浮物遮挡
+    let pair = displacementPair(p0, p1, height: h, wantReverse: false, topInset: 0, bottomInset: bottomInset)
+    assert(pair.forward == shift && pair.reverse == nil,
+           "Sparse body with ~15% sudden local overlay must still match shift=\(shift), got \(String(describing: pair))")
+
+    let unrelated = sparseFrame(2500, popupHeight: 0)
+    let miss = displacementPair(p0, unrelated, height: h, wantReverse: false, topInset: 0, bottomInset: bottomInset)
+    assert(miss.forward == nil, "Unrelated sparse frames must still be rejected, got \(String(describing: miss))")
+    print("PASS: sparse body tolerates 15% sudden local overlay without false positives on unrelated frames")
+}
+
+// 回归测试 3（对应 2026-12-11 日志末尾 height=13093）：
+// 已滚到底部且 90%+ 正文静止时，即使底部局部区域出现微小淡出或 3px 局部抖动，
+// 仍应判定为静止 (0, 0) 以正常自动结束，而不会误报 reverse=3 触发补滚死循环。
+do {
+    let h = 1800
+    let bottomInset = 230
+    let bodyH = h - bottomInset
+
+    func makeRow(_ seed: Int) -> [UInt8] {
+        var row = [UInt8](repeating: 255, count: sampleWidth * 4)
+        for x in 0..<sampleWidth {
+            var hash = UInt64(seed + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+            hash ^= hash >> 23
+            row[x * 4] = UInt8(50 + (hash & 140))
+            row[x * 4 + 1] = UInt8(50 + ((hash >> 8) & 140))
+            row[x * 4 + 2] = UInt8(50 + ((hash >> 16) & 140))
+            row[x * 4 + 3] = 255
+        }
+        return row
+    }
+
+    let baseRows = (0..<h).map { makeRow($0) }
+    var p0 = [UInt8](); p0.reserveCapacity(h * sampleWidth * 4)
+    var p1 = [UInt8](); p1.reserveCapacity(h * sampleWidth * 4)
+    for y in 0..<h {
+        p0.append(contentsOf: baseRows[y])
+        // 仅在正文最底部 90px（约 5.7%）模拟局部 3px 微抖动/悬浮条淡出，其余 94% 完全静止
+        if y >= bodyH - 90 && y < bodyH {
+            p1.append(contentsOf: baseRows[max(0, y - 3)])
+        } else {
+            p1.append(contentsOf: baseRows[y])
+        }
+    }
+    let bot = displacementPair(p0, p1, height: h, wantReverse: true, topInset: 0, bottomInset: bottomInset)
+    assert(bot.forward == 0 && bot.reverse == 0,
+           "Stationary bottom with localized 3px jitter must resolve as (0, 0), got \(String(describing: bot))")
+    print("PASS: localized 3px bottom jitter resolves as stationary instead of false reverse")
+}

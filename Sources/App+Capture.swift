@@ -497,8 +497,22 @@ extension App {
                             }
                             if matched != nil {
                                 if sessionAutomatic {
-                                    Log.write("ambiguous periodic content: forward=\(matched!) reverse=\(r); treating as failure")
-                                    effective = nil
+                                    // 自动模式先验消歧：已校准倍率且正向精准命中刚发出的预期步长、
+                                    // 同时反向位移大于正向（反向重叠更窄）时，优先采信正向，避免误报周期冲突。
+                                    var resolvedByExpected = false
+                                    if calibratedGain, let sent = lastSentFraction, sent > 0.05 {
+                                        let expected = Int((Double(image.height) * sent * measuredGain).rounded())
+                                        let tol = max(24, expected / 8)
+                                        if abs(matched! - expected) <= tol && r > matched! {
+                                            resolvedByExpected = true
+                                            effective = matched!
+                                            Log.write("resolved periodic conflict via expected shift: forward=\(matched!) expected=\(expected) reverse=\(r)")
+                                        }
+                                    }
+                                    if !resolvedByExpected {
+                                        Log.write("ambiguous periodic content: forward=\(matched!) reverse=\(r); treating as failure")
+                                        effective = nil
+                                    }
                                 } else {
                                     failures = 0
                                     updateCaptureBorderWarning("近似周期重复 · 已暂停防重")
@@ -519,8 +533,21 @@ extension App {
                             }
                             setStatus("等待画面稳定 · Esc 完成")
                             // 自动模式下若检测到画面已落在 previous 上方（例如撞底误回退或回退过头），
-                            // 绝不继续向上越退越远，而是向前补滚回到 previous 对齐位置。
+                            // 绝不继续向上越退越远，而是向前补滚回到 previous 对齐位置；
+                            // 但极小反向位移（< 12px）通常是触底微回弹或底部局部动效，应按静止走探底收官，避免耗尽配额强行转手动。
                             if sessionAutomatic, matched == nil, let r = reverse, r > 0 {
+                                if r < 12 {
+                                    failures = 0
+                                    unchanged += 1
+                                    let bottomLimit = stitcher.partCount > 1 ? 5 : 6
+                                    Log.write("ignored micro reverse r=\(r) at height=\(totalHeight) (unchanged=\(unchanged)/\(bottomLimit))")
+                                    if unchanged >= bottomLimit {
+                                        stopReason = stitcher.partCount > 1 ? "已滚到底部，自动结束" : "区域未发生滚动，请确认选中的是可滚动内容"
+                                        finish(); break
+                                    }
+                                    try await Task.sleep(nanoseconds: 220_000_000)
+                                    continue
+                                }
                                 if recovery.backtrackFraction() != nil {
                                     stableSteps = 0
                                     minAutoScrollInterval = 0.30
@@ -536,7 +563,7 @@ extension App {
                                 }
                             }
                             if sessionAutomatic && failures >= 2, let fraction = recovery.backtrackFraction() {
-                                // 偶发回退临时退回保守节奏，连续稳定 4 步后可自动恢复。
+                                // 偶发回退临时退回保守节奏，连续稳定后自动恢复。
                                 stableSteps = 0
                                 minAutoScrollInterval = 0.30
                                 postScrollWaitNs = 160_000_000
@@ -561,7 +588,8 @@ extension App {
                                     updateCaptureBorderWarning("重叠不足 · 请向上轻回滚")
                                     setStatus("画面重叠不足 · 请向上回滚到预览末尾再继续")
                                 }
-                                try await Task.sleep(nanoseconds: sessionAutomatic ? 400_000_000 : 1_000_000)
+                                let retryWaitNs: UInt64 = sessionAutomatic ? (failures == 1 ? 180_000_000 : 400_000_000) : 1_000_000
+                                try await Task.sleep(nanoseconds: retryWaitNs)
                             }
                             continue
                         }
@@ -609,15 +637,17 @@ extension App {
                                         Log.write(String(format: "tightened scroll actual=%.2f > safe=%.2f -> fraction=%.2f (locked 300ms)", actualRatio, safeCeiling, tighten))
                                     } else {
                                         stableSteps += 1
-                                        if stableSteps >= 4 {
+                                        let restoreThreshold = accelLocked ? 4 : 2
+                                        if stableSteps >= restoreThreshold {
                                             if !accelLocked && minAutoScrollInterval > 0.18 {
                                                 minAutoScrollInterval = 0.18
                                                 postScrollWaitNs = 80_000_000
                                                 Log.write("auto pace restored: interval=0.18s wait=80ms")
                                             }
                                             let targetFrac = min(scrollFraction, max(0.20, (safeCeiling * 0.85) / measuredGain))
+                                            let rampFactor = accelLocked ? 1.18 : 1.25
                                             if actualRatio < safeCeiling * 0.72 && recovery.fraction + 0.02 < targetFrac {
-                                                let nextFrac = min(targetFrac, recovery.fraction * 1.18)
+                                                let nextFrac = min(targetFrac, recovery.fraction * rampFactor)
                                                 recovery.fraction = nextFrac
                                                 Log.write(String(format: "ramped scroll fraction -> %.2f (actual=%.2f safe=%.2f)", nextFrac, actualRatio, safeCeiling))
                                             }
