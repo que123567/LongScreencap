@@ -370,27 +370,32 @@ let ideFirst = ideCodeDocument(0)
 ideAssembler.start(with: ideFirst)
 var idePrev = pixels(ideFirst)
 let ideOffsets = [84, 210, 350, 290, 220, 350, 480, 630, 770] // 包含 350 -> 290 -> 220 回滚再继续向下
-var ideFurthest = 0
+var idePosition = 0
 for off in ideOffsets {
     let frame = ideCodeDocument(off)
     let data = pixels(frame)
     let pair = displacementPair(idePrev, data, height: 600, wantReverse: true)
-    if off > ideFurthest {
-        let expectedShift = off - ideFurthest
+    if off > idePosition {
+        let expectedShift = off - idePosition
         assert(pair.forward == expectedShift, "IDE forward mismatch at off=\(off): expected \(expectedShift), got \(String(describing: pair.forward))")
         assert(pair.reverse == nil, "IDE forward scroll must not trigger reverse match at off=\(off)")
         let peeled = repeatedTailLength(data, idePrev, height: 600, shift: expectedShift)
         assert(peeled == 0, "IDE code page must NEVER falsely peel valid shift \(expectedShift) (got \(peeled))")
         assert(ideAssembler.append(frame, shift: expectedShift))
         idePrev = data
-        ideFurthest = off
-    } else if off < ideFurthest {
-        let expectedBack = ideFurthest - off
+        idePosition = off
+    } else if off < idePosition {
+        let expectedBack = idePosition - off
         assert(pair.forward == nil, "IDE up-scroll must never match forward at off=\(off)")
         assert(pair.reverse == expectedBack, "IDE reverse mismatch at off=\(off): expected \(expectedBack), got \(String(describing: pair.reverse))")
+        assert(ideAssembler.rewind(to: frame, shift: expectedBack))
+        idePrev = data
+        idePosition = off
     } else {
         assert(pair.forward == 0 && pair.reverse == 0)
     }
+    assert(ideAssembler.totalHeight == 600 + off)
+    assert(sourceBytes(stitchParts(ideAssembler.allParts())!) == sourceBytes(ideCodeDocument(0, height: 600 + off)))
 }
 assert(ideAssembler.totalHeight == 600 + 770)
 let expectedIde = ideCodeDocument(0, height: 600 + 770)
@@ -941,4 +946,226 @@ do {
     assert(bot.forward == 0 && bot.reverse == 0,
            "Stationary bottom with localized 3px jitter must resolve as (0, 0), got \(String(describing: bot))")
     print("PASS: localized 3px bottom jitter resolves as stationary instead of false reverse")
+}
+
+// 12-21 的两个选区：白底圆钮直径约 64px，箭杆宽度远小于 96 列采样间距。
+// 复用实测的底栏检测值，分别覆盖完全漏检、切中按钮与停滚后才淡出的情况。
+do {
+    for (width, height, cx, cy, insets) in [(1782, 1834, 894, 1545, [183, 217, 217, 183, 295]),
+                                           (2252, 1873, 1121, 1574, [303, 303, 193, 303, 193])] {
+        let deltas = [136, 130, 126, 150, 146]
+        let fullHeight = height + deltas.reduce(0, +)
+        let clean = ideCodeDocument(0, height: fullHeight, width: width)
+        func frame(_ offset: Int, button: Bool) -> CGImage {
+            let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(clean, in: CGRect(x: 0, y: height - fullHeight + offset, width: width, height: fullHeight))
+            if button {
+                ctx.translateBy(x: CGFloat(cx), y: CGFloat(height - cy))
+                ctx.setLineWidth(2)
+                ctx.setStrokeColor(gray: 0.92, alpha: 1)
+                ctx.strokeEllipse(in: CGRect(x: -31, y: -31, width: 62, height: 62))
+                ctx.setStrokeColor(gray: 0.1, alpha: 1)
+                ctx.strokeLineSegments(between: [CGPoint(x: 0, y: 14), CGPoint(x: 0, y: -14),
+                    CGPoint(x: -12, y: -2), CGPoint(x: 0, y: -14), CGPoint(x: 12, y: -2), CGPoint(x: 0, y: -14)])
+            }
+            return ctx.makeImage()!
+        }
+        var assembler = StitchAssembler()
+        assembler.start(with: frame(0, button: true))
+        var offset = 0
+        for (shift, inset) in zip(deltas, insets) {
+            offset += shift
+            assert(assembler.append(frame(offset, button: true), shift: shift, detectedBottomInset: inset))
+        }
+        let last = frame(offset, button: false)
+        assert(displacementPair(pixels(assembler.tailImage!), pixels(last), height: height, wantReverse: true,
+                                bottomInset: assembler.bottomInset).forward == 0)
+        assert(assembler.refreshTail(last))
+        let stitched = stitchParts(assembler.allParts())!
+        assert(stitched.height == fullHeight)
+        assert(stitched.dataProvider!.data! as Data == clean.dataProvider!.data! as Data,
+               "Residue from a full or partial button, or pixels missing at a seam")
+    }
+    print("PASS: 12-21 Codex arrow, partial arc and stationary fade leave no residue at either captured resolution")
+}
+
+// 轻滚先前进后撤，停在首屏、跨过起点，再向下截。逐帧对比真实导出像素。
+do {
+    var assembler = StitchAssembler()
+    let first = document(50)
+    assembler.start(with: first)
+    var position = 50
+    for next in [55, 71, 60, 59, 92, 265, 440, 470, 469, 277, 160, 50, 76, 35, 109] {
+        let image = document(next)
+        if next > position {
+            assert(assembler.append(image, shift: next - position))
+        } else {
+            assert(assembler.rewind(to: image, shift: position - next))
+        }
+        position = max(50, next)
+        assert(assembler.totalHeight == 300 + position - 50)
+        assert(sourceBytes(stitchParts(assembler.allParts())!) == sourceBytes(document(50, height: assembler.totalHeight)))
+        assert(pixels(assembler.tailImage!) == pixels(document(position)))
+    }
+    assert(!assembler.rewind(to: first, shift: 0))
+    assert(!assembler.rewind(to: first, shift: 300))
+    assert(!assembler.rewind(to: document(50, height: 299), shift: 59))
+    assert(assembler.totalHeight == 359)
+    print("PASS: immediate small reversals, multi-strip rewind, first-frame clamp and re-extension")
+}
+
+// 跨两个分段回滚，取回前段后再增长，每一步核对所有分段合在一起的原始像素。
+do {
+    var assembler = StitchAssembler()
+    var sealed: [CGImage] = []
+    assembler.start(with: document(0))
+    var position = 0
+    for next in [170, 340, 510, 680, 850, 1020, 1190, 1360, 1250, 1110, 980, 840, 680, 550, 443, 250, 50, 200] {
+        let image = document(next)
+        if next > position {
+            assert(assembler.append(image, shift: next - position))
+            if next == 510 || next == 1020 {
+                sealed.append(stitchParts(assembler.sealSegment(maxSearchFromBottom: 60)!)!)
+            }
+        } else {
+            let delta = position - next
+            let restore = assembler.needsPreviousSegment(reversing: delta)
+            if restore {
+                let before = assembler.totalHeight
+                assert(!assembler.rewind(to: image, shift: delta))
+                assert(assembler.totalHeight == before)
+            }
+            assert(assembler.rewind(to: image, shift: delta, restoring: restore ? sealed.removeLast() : nil))
+        }
+        position = next
+        let stitched = stitchParts(sealed + assembler.allParts())!
+        assert(stitched.height == 300 + next)
+        assert(assembler.totalHeight + sealed.reduce(0) { $0 + $1.height } == stitched.height)
+        assert(sourceBytes(stitched) == sourceBytes(document(0, height: 300 + next)))
+    }
+    assert(sealed.isEmpty)
+    print("PASS: rewind across two sealed segments, atomic restore failure and pixel-perfect resume")
+}
+
+// 64x64 的中心像素不落在 16x16 指纹网格上。模拟静止时按钮消失、随后立刻按 Esc。
+do {
+    func buffer(gray: UInt8, dot: Bool) -> CVPixelBuffer {
+        var result: CVPixelBuffer?
+        let status = CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &result)
+        precondition(status == kCVReturnSuccess)
+        let frame = result!
+        CVPixelBufferLockBaseAddress(frame, [])
+        let base = CVPixelBufferGetBaseAddress(frame)!
+        let stride = CVPixelBufferGetBytesPerRow(frame)
+        memset(base, Int32(gray), stride * 64)
+        if dot { memset(base.advanced(by: 48 * stride + 32 * 4), 0, 4) }
+        CVPixelBufferUnlockBaseAddress(frame, [])
+        return frame
+    }
+    let session = CaptureSession()
+    session.receiveFrame(buffer(gray: 90, dot: false))
+    session.buffersFrames = true
+    let handoff = try session.nextSnapshot()!
+    assert(pixels(handoff)[0] == 90)
+    session.receiveFrame(buffer(gray: 150, dot: false))
+    session.receiveFrame(buffer(gray: 255, dot: true))
+    session.receiveFrame(buffer(gray: 255, dot: false))
+    session.buffersFrames = false
+    session.receiveFrame(buffer(gray: 60, dot: false))
+    let scrolling = try session.nextSnapshot()!
+    let beforeFade = try session.nextSnapshot()!
+    let afterFade = try session.nextSnapshot()!
+    let end = try session.nextSnapshot()
+    assert(pixels(scrolling)[0] == 150 && end == nil)
+    let i = (48 * sampleWidth + 48) * 4
+    assert(pixels(beforeFade)[i] == 0 && pixels(afterFade)[i] == 255)
+    print("PASS: auto handoff, manual queue drain, fingerprint-skipped fade and stop boundary")
+
+    // 让生产者领先 192 帧。旧逻辑会只剩第 0 帧和第 129...191 帧。
+    let backlog = CaptureSession()
+    backlog.buffersFrames = true
+    for i in 0..<192 { backlog.receiveFrame(buffer(gray: UInt8(i), dot: false)) }
+    backlog.buffersFrames = false
+    var kept = [Int]()
+    while let frame = try backlog.nextSnapshot() { kept.append(Int(pixels(frame)[0])) }
+    assert(kept.count == 64 && kept.first == 0 && kept.last == 191)
+    for (a, b) in zip(kept, kept.dropFirst()) { assert((1...6).contains(b - a)) }
+    print("PASS: queue pressure keeps overlapping frames throughout the backlog")
+}
+
+// 顶部标题与底部输入框在反向裁剪、再追加期间各保留一次。
+do {
+    let first = document(0, chrome: true)
+    var assembler = StitchAssembler()
+    assembler.start(with: first)
+    var offset = 0
+    for next in [150, 290, 250, 131, 39, 42, 174, 173] {
+        let frame = document(next, chrome: true)
+        if next > offset {
+            assert(assembler.append(frame, shift: next - offset, detectedBottomInset: 60, detectedTopInset: 24))
+        } else {
+            assert(assembler.rewind(to: frame, shift: offset - next))
+        }
+        offset = next
+        let expected = [first.cropping(to: CGRect(x: 0, y: 0, width: 200, height: 24))!,
+                        document(24, height: 216 + next),
+                        first.cropping(to: CGRect(x: 0, y: 240, width: 200, height: 60))!]
+        assert(assembler.allParts().flatMap(sourceBytes) == expected.flatMap(sourceBytes))
+    }
+    print("PASS: fixed header and composer appear once through reversals and small forward steps")
+}
+
+// 12-21 16:47 的 757px 选区。稀疏文字落在旧 FFT 未读取的奇数列，
+// 其余部分为重复表格线。每一步都验证方向、高度和拼出的正文。
+do {
+    let h = 757, stride = sampleWidth * 4
+    var doc = [UInt8](repeating: 255, count: 2400 * stride)
+    for y in 0..<2400 {
+        if y % 102 == 0 {
+            for x in 6..<90 { doc[y * stride + x * 4] = 190 }
+        }
+        if y % 51 < 23 { continue }
+        var bits = UInt64(y + 1) &* 6364136223846793005
+        for x in Swift.stride(from: 9, to: 42, by: 2) {
+            if bits & (1 << 63) != 0 {
+                let i = y * stride + x * 4
+                doc[i] = 30; doc[i + 1] = 30; doc[i + 2] = 30
+            }
+            bits <<= 1
+        }
+    }
+    func frame(_ origin: Int) -> CGImage {
+        let data = Data(doc[(origin * stride)..<((origin + h) * stride)])
+        return CGImage(width: sampleWidth, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: CGDataProvider(data: data as CFData)!, decode: nil,
+                       shouldInterpolate: false, intent: .defaultIntent)!
+    }
+    var assembler = StitchAssembler()
+    assembler.start(with: frame(0))
+    var pos = 0
+    let steps = [212, 360, 423, 12, -4, 6, -28, 14, -12, 22, -2, 2, -572, 572, -563, 563, -585, 587]
+    for d in steps {
+        let next = frame(pos + d)
+        let pair = displacementPair(pixels(assembler.tailImage!), pixels(next), height: h,
+                                    wantReverse: true, bottomInset: 121)
+        assert(pair.forward == (d > 0 ? d : nil) && pair.reverse == (d < 0 ? -d : nil),
+               "Incorrect direction or distance at \(pos), expected \(d), got \(pair)")
+        if d > 0 { assert(assembler.append(next, shift: d)) }
+        else { assert(assembler.rewind(to: next, shift: -d)) }
+        pos += d
+        assert(assembler.totalHeight == h + pos)
+        assert(assembler.allParts().flatMap(sourceBytes) == Array(doc.prefix((pos + h) * stride)))
+    }
+    print("PASS: sparse 757px viewport, frequent reversals and genuine large jumps preserve every row")
+}
+
+do {
+    let periodic = displacementPair(repeatingRows(0), repeatingRows(7), height: 300, wantReverse: true)
+    assert(periodic.forward == nil && periodic.reverse == nil)
+    let unrelated = displacementPair(pixels(document(0)), pixels(document(1400)), height: 300, wantReverse: true)
+    assert(unrelated.forward == nil && unrelated.reverse == nil)
+    print("PASS: repeated rows and unrelated frames cannot authorize a rewind")
 }

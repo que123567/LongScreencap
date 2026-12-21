@@ -4,16 +4,23 @@ import Carbon
 
 // 框选、自动/手动滚动和截图生命周期。
 extension App {
+    private static let autoScrollTag: Int64 = 0x4C534352
     @objc func discard() {
         guard capturing || hasCapture else { return }
         discardPending = true
         if capturing { stopCapture() } else { clearResult(); setStatus("已放弃当前截图。"); show() }
     }
 
-    /// 取消工作任务后仍保持 stopping，直到异步流停止，避免启动新会话时重入。
+    /// 停止接收新帧后保持 stopping，直到队列清空、异步流停止。
     func stopCapture() {
         unregisterStopHotkeys()
-        phase = .stopping; task?.cancel()
+        phase = .stopping
+        if !sessionAutomatic, previous != nil, !discardPending {
+            // 冻结手动队列，处理完按下 Esc 前已经到达的回滚帧。
+            activeSession?.buffersFrames = false
+        } else {
+            task?.cancel()
+        }
         Log.write("stopCapture reason=\(stopReason)")
         buildStatusMenu()
     }
@@ -103,9 +110,8 @@ extension App {
         guard capturing && sessionAutomatic else { return }
         sessionAutomatic = false
         activeSession?.buffersFrames = true
-        activeSession?.resetPending()
         updateHUDModeAppearance(paused: false)
-        setStatus("已切为手动滚动 · 请向下滚动 · Esc 完成")
+        setStatus("已切为手动 · 上滚缩短，下滚继续 · Esc 完成")
         Log.write("user switched to manual during capture")
         buildStatusMenu()
     }
@@ -262,7 +268,47 @@ extension App {
         // A positioned wheel event targets the selected scroll pane without clicking links.
         let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: fraction > 0 ? -step : step, wheel2: 0, wheel3: 0)
         event?.location = scrollPoint
+        event?.setIntegerValueField(.eventSourceUserData, value: Self.autoScrollTag)
         event?.post(tap: .cghidEventTap)
+    }
+
+    /// 自动滚动时第一下手动上滚就停止发送滚轮事件，即使两次采样间净位移仍向下。
+    private func observeUpwardScroll() -> Any? {
+        NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, self.capturing, self.sessionAutomatic,
+                  event.scrollingDeltaY > 0,
+                  event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Self.autoScrollTag,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == self.targetApp?.processIdentifier
+            else { return }
+            self.switchToManualDuringCapture()
+        }
+    }
+
+    /// 跨越切缝时只读回相邻一段。解码或裁剪失败时保留原来的分段与匹配基准。
+    private func rewindCapture(to image: CGImage, data: [UInt8], shift: Int) async -> Bool {
+        var restored: CGImage?
+        var segmentURL: URL?
+        if stitcher.needsPreviousSegment(reversing: shift) {
+            guard let segment = await sealTasks.last?.value else { return false }
+            restored = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+                guard let source = CGImageSourceCreateWithURL(segment.fileURL as CFURL, nil) else { return nil }
+                return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+            }.value
+            guard restored?.height == segment.height else { return false }
+            segmentURL = segment.fileURL
+        }
+        guard stitcher.rewind(to: image, shift: shift, restoring: restored),
+              let tail = stitcher.tailImage else { return false }
+        if let restored, let segmentURL {
+            sealTasks.removeLast()
+            sealedTotalHeight -= restored.height
+            try? FileManager.default.removeItem(at: segmentURL)
+        }
+        totalHeight = stitcher.totalHeight
+        cachedStitchedImage = nil
+        previous = tail === image ? data : pixels(tail)
+        Log.write("rewind r=\(shift) total=\(overallTotalHeight)")
+        return true
     }
 
     /// 清理所有已封存的临时分段文件与后台写盘任务。
@@ -276,6 +322,12 @@ extension App {
             try? FileManager.default.removeItem(at: dir)
             tempSegmentDir = nil
         }
+    }
+
+    private func updateCaptureProgress() {
+        statusHeader?.title = statusMenuHeader()
+        hudProgress.stringValue = hudProgressText()
+        refreshThumbnail()
     }
 
     func hudProgressText() -> String {
@@ -349,22 +401,7 @@ extension App {
         session.cropInPoints = captureCrop
         session.windowSize = captureWindowSize
         task = Task {
-            // 手动模式下暂存小步长候选帧，累计达到最小提交步长或停顿/结束时再一次性提交，
-            // 避免 60fps 下产生数百个极薄碎片。
-            var deferredCommit: (image: CGImage, data: [UInt8], shift: Int, overlay: Int, topOverlay: Int, at: Date)?
-            @MainActor func flushDeferredCommit() {
-                guard let pending = deferredCommit else { return }
-                deferredCommit = nil
-                guard trySealSegmentIfNeeded(nextShift: pending.shift, width: pending.image.width) else {
-                    return
-                }
-                if stitcher.append(pending.image, shift: pending.shift, detectedBottomInset: pending.overlay, detectedTopInset: pending.topOverlay) {
-                    totalHeight = stitcher.totalHeight
-                    cachedStitchedImage = nil
-                    self.previous = pending.data
-                    Log.write("append(deferred) d=\(pending.shift) top=\(pending.topOverlay) overlay=\(pending.overlay) total=\(totalHeight)")
-                }
-            }
+            let wheelMonitor = sessionAutomatic ? observeUpwardScroll() : nil
             do {
                 guard let filter, let config else { throw NSError(domain: "LongScreenshot", code: 1, userInfo: [NSLocalizedDescriptionKey: "缺少截图区域"]) }
                 try await session.start(filter: filter, configuration: config)
@@ -387,8 +424,8 @@ extension App {
                 var lastScrollTime: Date?
                 var isPaused = false
                 let started = Date()
-                while !Task.isCancelled && capturing {
-                    if let targetApp, NSWorkspace.shared.frontmostApplication?.processIdentifier != targetApp.processIdentifier {
+                while !Task.isCancelled && (capturing || (stopping && !sessionAutomatic)) {
+                    if capturing, let targetApp, NSWorkspace.shared.frontmostApplication?.processIdentifier != targetApp.processIdentifier {
                         // 切走目标应用时注销停止热键，让 Esc 在前台应用里恢复正常功能；200ms 轮询实现切回即续。
                         unregisterStopHotkeys()
                         if !isPaused {
@@ -403,17 +440,19 @@ extension App {
                         isPaused = false
                         updateHUDModeAppearance(paused: false)
                     }
-                    registerStopHotkeys()
+                    if capturing { registerStopHotkeys() }
                     // 自动模式的稳定快照已带采样像素；手动模式仍在 detached 里现算。
                     var sampledData: [UInt8]?
                     let sampledImage: CGImage?
                     if sessionAutomatic {
                         let hit = try await session.stableSnapshot(after: seqBeforeScroll)
+                        guard sessionAutomatic else { continue }
                         sampledImage = hit?.image; sampledData = hit?.data
                     } else {
                         sampledImage = try session.nextSnapshot()
                     }
                     guard let image = sampledImage else {
+                        if stopping { break }
                         if previous == nil && Date().timeIntervalSince(started) > 12 {
                             stopReason = "采集已启动但未收到画面，已停止"; finish(); break
                         }
@@ -425,7 +464,6 @@ extension App {
                                 unstable = 0
                                 sessionAutomatic = false
                                 session.buffersFrames = true
-                                session.resetPending()
                                 updateHUDModeAppearance(paused: false)
                                 buildStatusMenu()
                                 Log.write("no stable frame for ~10s; switched to manual for this session")
@@ -434,20 +472,14 @@ extension App {
                             }
                             setStatus("等待滚动动画结束 · Esc 停止")
                         }
-                        if !sessionAutomatic, let pending = deferredCommit, Date().timeIntervalSince(pending.at) > 0.18 {
-                            flushDeferredCommit()
-                            hudProgress.stringValue = hudProgressText()
-                            setStatus("手动滚动 · 请继续向下滚动 · Esc 保存")
-                        }
                         try await Task.sleep(nanoseconds: sessionAutomatic ? 200_000_000 : 20_000_000)
                         continue
                     }
                     unstable = 0
                     try Task.checkCancellation()
                     let reference = previous
-                    // detached 闭包读不了 MainActor 状态，反向探测开关与已知固定栏高度先取成值；
+                    // 自动模式也检查反向位移，作为滚轮监听未收到事件时的兜底。
                     // 位移匹配、周期尾剥离与顶/底部浮层检测全部在后台线程一次性完成，避免阻塞主线程。
-                    let wantReverse = !sessionAutomatic || failures > 0 || recovery.attempts > 0
                     let knownTopInset = stitcher.topInset
                     let knownBottomInset = stitcher.bottomInset
                     let (data, matched, reverse, peeledShift, peelSteps, detectedOverlay, detectedTopOverlay) = await Task.detached(priority: .userInitiated) {
@@ -455,11 +487,12 @@ extension App {
                         guard let reference else {
                             return (data, nil as Int?, nil as Int?, nil as Int?, [(Int, Int)](), 0, 0)
                         }
-                        let pair = displacementPair(reference, data, height: image.height, wantReverse: wantReverse, topInset: knownTopInset, bottomInset: knownBottomInset)
+                        let pair = displacementPair(reference, data, height: image.height, wantReverse: true, topInset: knownTopInset, bottomInset: knownBottomInset)
                         var effective = pair.forward
                         var steps: [(Int, Int)] = []
                         let hasReverseConflict = (pair.reverse ?? 0) > 0
-                        if !hasReverseConflict, let m = effective, m >= 12 {
+                        // 分散的唯一行已确认精确距离时，不能再按末尾的局部周期削短它。
+                        if !pair.confirmedByRows, !hasReverseConflict, let m = effective, m >= 12 {
                             var d = m, peels = 0
                             while peels < 3 {
                                 let delta = repeatedTailLength(data, reference, height: image.height, shift: d)
@@ -488,11 +521,20 @@ extension App {
                         // 手动模式暂停并说明；自动模式按匹配失败走既有恢复。
                         var effective = peeledShift
                         if let r = reverse, r > 0 {
-                            if matched == nil && !sessionAutomatic {
+                            // 程序为恢复重叠主动发出的反向滚动、触底微回弹仍走自动恢复。
+                            if matched == nil, !sessionAutomatic || (recovery.attempts == 0 && r >= 12) {
+                                if sessionAutomatic { switchToManualDuringCapture() }
+                                guard await rewindCapture(to: image, data: data, shift: r) else {
+                                    updateCaptureBorderWarning("回滚失败 · 已保留原图")
+                                    setStatus("无法回滚到该位置 · 已保留原图")
+                                    continue
+                                }
                                 failures = 0
-                                setStatus("已截取末尾上方 \(r) px · 不会重复拼接 · 回到底部继续")
-                                // 手动模式不长睡，避免 60fps 帧队列积压导致回滚延迟或顶爆丢帧。
-                                try await Task.sleep(nanoseconds: 1_000_000)
+                                unchanged = 0
+                                recovery.recovered()
+                                updateCaptureBorderWarning(nil)
+                                updateCaptureProgress()
+                                setStatus(overallTotalHeight == image.height ? "已回到起点 · 下滚继续" : "已回退 · 下滚继续 · Esc 完成")
                                 continue
                             }
                             if matched != nil {
@@ -517,7 +559,6 @@ extension App {
                                     failures = 0
                                     updateCaptureBorderWarning("近似周期重复 · 已暂停防重")
                                     setStatus("内容近似周期重复，已暂停防重 · 请继续滚动")
-                                    try await Task.sleep(nanoseconds: 1_000_000)
                                     continue
                                 }
                             }
@@ -578,15 +619,14 @@ extension App {
                                 if sessionAutomatic && recovery.attempts >= 3 {
                                     sessionAutomatic = false
                                     session.buffersFrames = true
-                                    session.resetPending()
                                     updateHUDModeAppearance(paused: false)
                                     updateCaptureBorderWarning("已转手动 · 向上稍退恢复重叠")
                                     buildStatusMenu()
                                     Log.write("match failed after 3 backtracks; switched to manual for this session")
                                     setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 完成")
                                 } else if !sessionAutomatic && failures >= 4 {
-                                    updateCaptureBorderWarning("重叠不足 · 请向上轻回滚")
-                                    setStatus("画面重叠不足 · 请向上回滚到预览末尾再继续")
+                                    updateCaptureBorderWarning("重叠不足 · 请回到上次位置")
+                                    setStatus("画面重叠不足 · 请回到预览末尾再继续")
                                 }
                                 let retryWaitNs: UInt64 = sessionAutomatic ? (failures == 1 ? 180_000_000 : 400_000_000) : 1_000_000
                                 try await Task.sleep(nanoseconds: retryWaitNs)
@@ -601,7 +641,6 @@ extension App {
                             unchanged = 0
                             if !trySealSegmentIfNeeded(nextShift: d, width: image.width) {
                                 // 已达最大分段上限（10 段），直接收官进预览。
-                                deferredCommit = nil
                                 stopReason = "已达最大分段上限（\(App.maxSegmentCount) 段）自动结束"
                                 Log.write("max segment cap at segments=\(activeSegmentCount) height=\(overallTotalHeight) + \(d)")
                                 finish(); break
@@ -656,27 +695,16 @@ extension App {
                                     }
                                 }
                             }
-                            // 手动滚动时若单步很小，暂不急着切割推进，等累计到 ≥ 20% 选区高度（上限 120px）或停顿再提交。
-                            let minCommit = sessionAutomatic ? 1 : min(120, max(24, image.height / 5))
-                            if !sessionAutomatic && d < minCommit {
-                                if let existing = deferredCommit, d < existing.shift {
-                                    // 用户开始回退，先提交此前最远合法进度。
-                                    flushDeferredCommit()
-                                } else {
-                                    deferredCommit = (image, data, d, overlay, topOverlay, Date())
-                                }
-                            } else {
-                                deferredCommit = nil
-                                guard stitcher.append(image, shift: d, detectedBottomInset: overlay, detectedTopInset: topOverlay) else {
-                                    setStatus("拼接等待 · Esc 保存")
-                                    try await Task.sleep(nanoseconds: 900_000_000)
-                                    continue
-                                }
-                                totalHeight = stitcher.totalHeight; cachedStitchedImage = nil; self.previous = data
-                                Log.write("append d=\(d) top=\(topOverlay) overlay=\(overlay) total=\(totalHeight)")
+                            guard stitcher.append(image, shift: d, detectedBottomInset: overlay, detectedTopInset: topOverlay) else {
+                                setStatus("拼接等待 · Esc 保存")
+                                continue
                             }
+                            totalHeight = stitcher.totalHeight; cachedStitchedImage = nil; self.previous = data
+                            Log.write("append d=\(d) top=\(topOverlay) overlay=\(overlay) total=\(totalHeight)")
                         } else {
-                            if !sessionAutomatic { flushDeferredCommit() }
+                            if stitcher.tailImage !== image, stitcher.refreshTail(image) {
+                                cachedStitchedImage = nil
+                            }
                             unchanged = wasRecovering ? 0 : unchanged + 1
                             let bottomLimit = stitcher.partCount > 1 ? 5 : 6
                             if sessionAutomatic && unchanged >= bottomLimit {
@@ -688,26 +716,22 @@ extension App {
                         stitcher.start(with: image); totalHeight = stitcher.totalHeight; cachedStitchedImage = nil; previous = data
                         Log.write("first frame \(image.width)x\(image.height)")
                     }
-                    statusHeader?.title = statusMenuHeader()
-                    hudProgress.stringValue = hudProgressText()
-                    setStatus(sessionAutomatic ? "自动滚动中 · Esc 停止并预览" : "请向下滚动 · 停顿不结束 · Esc 保存")
-                    if lastThumb == nil || Date().timeIntervalSince(lastThumb!) > 0.6 {
-                        lastThumb = Date(); refreshThumbnail()
-                    }
-                    if sessionAutomatic {
-                        // 自适应滚轮最小间隔（默认 180ms，检测到加速或回退后自动放宽至 300ms）。
-                        if let last = lastScrollTime {
-                            let elapsed = Date().timeIntervalSince(last)
-                            if elapsed < minAutoScrollInterval {
-                                try await Task.sleep(nanoseconds: UInt64((minAutoScrollInterval - elapsed) * 1_000_000_000))
-                            }
+                    updateCaptureProgress()
+                    setStatus(sessionAutomatic ? "自动滚动中 · 上滚转手动 · Esc 完成" : "下滚继续 · 上滚缩短 · Esc 完成")
+                    guard sessionAutomatic else { continue }
+                    // 等待期间可能收到用户上滚，发送前再检查一次。
+                    if let last = lastScrollTime {
+                        let elapsed = Date().timeIntervalSince(last)
+                        if elapsed < minAutoScrollInterval {
+                            try await Task.sleep(nanoseconds: UInt64((minAutoScrollInterval - elapsed) * 1_000_000_000))
                         }
-                        seqBeforeScroll = session.currentFrameSequence()
-                        lastScrollTime = Date()
                     }
+                    guard sessionAutomatic else { continue }
+                    seqBeforeScroll = session.currentFrameSequence()
+                    lastScrollTime = Date()
                     // 首步用 ≤45% 试探，避免高倍率 App 第一脚就滚穿触发 2 秒回退；校准后立刻放大到安全上限。
                     let stepToSend = (!calibratedGain && recovery.fraction > 0.45) ? 0.45 : recovery.fraction
-                    if sessionAutomatic { lastSentFraction = stepToSend }
+                    lastSentFraction = stepToSend
                     scrollDown(fraction: stepToSend)
                     // 探底采用阶梯退避（180→280→400→500ms），既能接住网页懒加载，又把到底收尾从 ~5.6s 缩至 ~2.1s。
                     let autoDelayNs: UInt64
@@ -717,16 +741,15 @@ extension App {
                     } else {
                         autoDelayNs = postScrollWaitNs
                     }
-                    try await Task.sleep(nanoseconds: sessionAutomatic ? autoDelayNs : 1_000_000)
+                    try await Task.sleep(nanoseconds: autoDelayNs)
                 }
-                flushDeferredCommit()
             } catch is CancellationError {
                 // Always release the capture session, including cancellation during startup.
-                flushDeferredCommit()
             } catch {
                 Log.write("capture error: \((error as NSError).domain)/\((error as NSError).code) \(error.localizedDescription)")
                 stopReason = "截取失败（不会自动重试）：\((error as NSError).domain) / \((error as NSError).code) · \(error.localizedDescription)"; finish()
             }
+            if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
             // stopCapture 挂起时不能让 stopping 永久卡住；3 秒超时后强制走清理。
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { await session.stop() }

@@ -12,27 +12,46 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var latestFrameSeq: UInt64 = 0
     private var materializedSeq: UInt64 = 0
     private var latestImage: CGImage?
-    private var pending: [CGImage] = []
+    private var pending: [(sequence: UInt64, image: CGImage)] = []
     private var pendingBytes = 0
     private var buffering = false
+    // 指纹相同的最后一帧仍可能包含按钮淡出。只保留一个缓冲，空闲时限频读回。
+    private var idleBuffer: CVPixelBuffer?
+    private var lastManualRead: TimeInterval = 0
     private var lastManualFingerprint: [UInt32]?
     // 仅在 sampleHandlerQueue 串行访问，避免 60fps 下每帧重复堆分配指纹数组。
     private var fpScratch = [UInt32](repeating: 0, count: 256)
     var buffersFrames: Bool {
         get { lock.lock(); defer { lock.unlock() }; return buffering }
-        set { lock.lock(); buffering = newValue; if !newValue { lastManualFingerprint = nil }; lock.unlock() }
+        set {
+            lock.withLock {
+                // 自动转手动时承接用户接管前最后一帧，即使页面没有再重绘也能拼到当前位置。
+                if newValue && !buffering {
+                    idleBuffer = latestBuffer
+                    latestBuffer = nil
+                }
+                buffering = newValue
+                lastManualFingerprint = nil
+            }
+        }
     }
     // A bounded chronological queue preserves overlap during manual scrolling.
     func nextSnapshot() throws -> CGImage? {
-        lock.lock(); defer { lock.unlock() }
-        if let failure { throw failure }
-        guard !pending.isEmpty else { return nil }
-        let image = pending.removeFirst()
-        pendingBytes -= image.bytesPerRow * image.height
-        return image
-    }
-    func resetPending() {
-        lock.lock(); pending.removeAll(); pendingBytes = 0; lastManualFingerprint = nil; lock.unlock()
+        let now = ProcessInfo.processInfo.systemUptime
+        let next: (CGImage?, CVPixelBuffer?) = try lock.withLock {
+            if let failure { throw failure }
+            if !pending.isEmpty {
+                let image = pending.removeFirst().image
+                pendingBytes -= image.bytesPerRow * image.height
+                lastManualRead = now
+                return (image, nil)
+            }
+            guard let idleBuffer, !buffering || now - lastManualRead >= 0.18 else { return (nil, nil) }
+            self.idleBuffer = nil
+            lastManualRead = now
+            return (nil, idleBuffer)
+        }
+        return next.0 ?? next.1.flatMap(materialize)
     }
     // 配置仅在 start 前写入；采集中不得修改。
     var frameRate = 60
@@ -55,6 +74,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         stream = nil
         lock.withLock {
             latestBuffer = nil
+            idleBuffer = nil
             latestImage = nil
             pending.removeAll()
             pendingBytes = 0
@@ -290,6 +310,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         // 同时保持总超时 ~960ms 与首帧渲染宽限 150ms 不变。
         for attempt in 0..<32 {
             try Task.checkCancellation()
+            if buffersFrames { return nil } // 用户已接管，改由手动队列按顺序处理
             if let handle = try latestFrameHandle() {
                 // 若滚动后尚未收到新帧，前 5 轮（~150ms）继续等待渲染，不急着把旧帧当静止返回。
                 if let after = afterSequence, handle.seq == after, attempt < 5 {
@@ -348,6 +369,11 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
               let rawStatus = attachments.first?[.status] as? Int,
               SCFrameStatus(rawValue: rawStatus) == .complete,
               let buffer = sampleBuffer.imageBuffer else { return }
+        receiveFrame(buffer)
+    }
+
+    // 由采集队列串行调用。回归测试可直接送入像素缓冲，无需请求录屏权限。
+    func receiveFrame(_ buffer: CVPixelBuffer) {
         lock.lock()
         let needBuffer = buffering
         if !needBuffer {
@@ -365,6 +391,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
             lock.lock()
             let isDuplicate = lastManualFingerprint.map { fingerprintsEqual($0, fpScratch) } ?? false
             if isDuplicate {
+                if buffering { idleBuffer = buffer }
                 lock.unlock()
                 return
             }
@@ -379,19 +406,26 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         materializedSeq = latestFrameSeq
         latestBuffer = nil
         if buffering {
+            idleBuffer = nil
             if hasFP {
                 lastManualFingerprint = fpScratch
             } else {
                 lastManualFingerprint = nil
             }
             let cost = image.bytesPerRow * image.height
-            // 缓存超限时优先抽稀队列中间帧（保住队头衔接帧，防止 120fps 猛划时丢掉最早的重叠帧导致断链）。
-            while !pending.isEmpty && (pendingBytes + cost > 384_000_000 || pending.count >= 64) {
-                let dropIndex = pending.count >= 3 ? 1 : 0
-                let removed = pending.remove(at: dropIndex)
+            pending.append((latestFrameSeq, image))
+            pendingBytes += cost
+            // 保留队头衔接帧和最新帧，在最密集处抽稀。反复删除第二帧会让
+            // 队头到下一帧的跨度无限增长，即使匀速慢滚也可能失去重叠。
+            while pending.count > 1 && (pendingBytes > 384_000_000 || pending.count > 64) {
+                var dropIndex = 0, shortest = UInt64.max
+                for i in 1..<(pending.count - 1) {
+                    let span = pending[i + 1].sequence &- pending[i - 1].sequence
+                    if span < shortest { shortest = span; dropIndex = i }
+                }
+                let removed = pending.remove(at: dropIndex).image
                 pendingBytes -= removed.bytesPerRow * removed.height
             }
-            pending.append(image); pendingBytes += cost
         }
         lock.unlock()
     }

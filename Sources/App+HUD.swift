@@ -70,12 +70,14 @@ final class CaptureBorderView: NSView {
 
 // 防止长图缩略图后台渲染堆积，并缓存已提交片段的 250px 宽轻量缩略条带，避免 O(N²) 反复重缩原图。
 private var hudThumbRendering = false
+private var hudThumbRequested = false
 
 private final class HUDThumbCache: @unchecked Sendable {
     private let lock = NSLock()
     private var sourceWidth: Int = 0
     private var thumbWidth: Int = 0
     private var firstPartID: ObjectIdentifier?
+    private var sources: [CGImage] = []
     private var strips: [(image: CGImage, origHeight: Int)] = []
 
     func reset() {
@@ -83,6 +85,7 @@ private final class HUDThumbCache: @unchecked Sendable {
         sourceWidth = 0
         thumbWidth = 0
         firstPartID = nil
+        sources.removeAll()
         strips.removeAll(keepingCapacity: false)
         lock.unlock()
     }
@@ -93,12 +96,17 @@ private final class HUDThumbCache: @unchecked Sendable {
         lock.lock()
         if self.sourceWidth != sourceWidth ||
             self.thumbWidth != thumbWidth ||
-            self.firstPartID != firstID ||
-            committed.count < self.strips.count {
+            self.firstPartID != firstID {
             self.sourceWidth = sourceWidth
             self.thumbWidth = thumbWidth
             self.firstPartID = firstID
+            self.sources.removeAll()
             self.strips.removeAll(keepingCapacity: false)
+        }
+        // 回滚只会改写后缀。即使回退后又长到相同片数，也只复用仍指向原图的前缀。
+        while let last = sources.last, sources.count > committed.count || committed[sources.count - 1] !== last {
+            sources.removeLast()
+            strips.removeLast()
         }
         let existingCount = self.strips.count
         let existingStrips = self.strips
@@ -133,6 +141,7 @@ private final class HUDThumbCache: @unchecked Sendable {
             self.firstPartID == firstID &&
             self.strips.count == existingCount {
             self.strips.append(contentsOf: newlyRendered)
+            self.sources = committed
             let result = self.strips
             lock.unlock()
             return result
@@ -413,19 +422,15 @@ extension App {
     /// 相邻片段共用整数像素边界，避免缩放取整产生横线或缝隙。
     /// 已提交片段仅首次缩放为 250px 宽轻量条带并缓存，后续只缩新增片段与尾帧，消除超长截图时的 O(N²) 重绘。
     func refreshThumbnail() {
-        guard !hudThumbRendering, hud != nil else { return }
-        let committed = stitcher.committedParts
-        let tailStrip: CGImage?
-        if let tail = stitcher.tailImage {
-            if stitcher.tailCommittedY <= 0 {
-                tailStrip = tail
-            } else {
-                let rem = tail.height - stitcher.tailCommittedY
-                tailStrip = rem > 0 ? tail.cropping(to: CGRect(x: 0, y: stitcher.tailCommittedY, width: tail.width, height: rem)) : nil
-            }
-        } else {
-            tailStrip = nil
+        guard let currentPanel = hud else { return }
+        // 合并密集更新，但始终补画最后一次，避免手停在回滚点时仍显示旧的长图。
+        if hudThumbRendering {
+            hudThumbRequested = true
+            return
         }
+        hudThumbRequested = false
+        let committed = stitcher.committedParts
+        let tailStrip = stitcher.tailStrip
         let capturedHeight = totalHeight
         guard let first = committed.first ?? tailStrip, capturedHeight > 0 else { return }
         let maxHeight = hudMaxHeight, chrome = hudChromeHeight()
@@ -461,8 +466,14 @@ extension App {
                 }
                 return ctx.makeImage()
             }.value
-            hudThumbRendering = false
-            guard let self, let panel = self.hud, let thumb else { return }
+            defer {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    hudThumbRendering = false
+                    if hudThumbRequested { self?.refreshThumbnail() }
+                }
+            }
+            guard let self, let panel = self.hud, panel === currentPanel, let thumb else { return }
             self.hudThumb.image = NSImage(cgImage: thumb, size: NSSize(width: thumb.width, height: thumb.height))
             self.hudPlaceholder.isHidden = true
             let boxHeight = CGFloat(thumb.height) + 8

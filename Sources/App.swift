@@ -74,7 +74,6 @@ struct SealedSegment: Sendable {
     var captureScreenFrame = NSRect.zero
     var discardPending = false
     var lastCaptureSaved = false
-    var lastThumb: Date?
     var scrollFraction = 0.50
     // 用户持久化的默认模式；单次截图降级手动只改 sessionAutomatic，不污染后续截图。
     var automatic = true

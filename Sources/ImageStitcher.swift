@@ -551,23 +551,116 @@ private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UI
     evaluateCandidatesDetailed(o, n, height: height, stationary: stationary, candidates: candidates, topInset: topInset, bottomInset: bottomInset)?.shift
 }
 
-/// 单次 FFT 同时计算正向与（按需）反向位移：
+@inline(__always)
+private func verticalEdge(_ row: UnsafePointer<UInt8>, _ x: Int) -> Int {
+    let i = x * 4, j = i + 2 * sampleWidth * 4
+    let a = Int(row[i]) + 2 * Int(row[i + 1]) + Int(row[i + 2])
+    let b = Int(row[j]) + 2 * Int(row[j + 1]) + Int(row[j + 2])
+    return (a - b) / 4
+}
+
+// 同时在两帧中找只出现一次的文字边缘。以相隔 2 行的亮度变化作为特征，
+// 纯色背景、竖线和整段重复的表格边框不能投票。正负位移在同一张表中竞争。
+private func distinctRowShift(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>,
+                              rows: Range<Int>, maxShift: Int) -> Int? {
+    guard rows.count >= 32 else { return nil }
+    func index(_ data: UnsafePointer<UInt8>) -> [UInt64: Int] {
+        var positions = [UInt64: Int]()
+        positions.reserveCapacity(rows.count)
+        var previous: UInt64 = 0
+        for y in rows.lowerBound..<(rows.upperBound - 2) {
+            let a = data + y * sampleWidth * 4
+            var key: UInt64 = 0
+            for x in 4..<(sampleWidth - 4) {
+                let delta = verticalEdge(a, x)
+                if abs(delta) >= 16 {
+                    key = key &* 257 &+ UInt64(delta > 0 ? x : x + sampleWidth)
+                }
+            }
+            // 单行短笔画常在不同字符中重复。以相邻两行的组合区分它们。
+            if y > rows.lowerBound && (key != 0 || previous != 0) {
+                let pair = previous &* 0x9e3779b97f4a7c15 &+ key
+                positions[pair] = positions[pair] == nil ? y : -1
+            }
+            previous = key
+        }
+        return positions
+    }
+    let a = index(old), b = index(new)
+    var votes = [Int: Int]()
+    for (yKey, y) in a where y >= 0 {
+        guard let z = b[yKey], z >= 0, y != z, abs(y - z) <= maxShift else { continue }
+        votes[y - z, default: 0] += 1
+    }
+    guard let (shift, count) = votes.max(by: { $0.value < $1.value }), count >= 12,
+          votes.values.reduce(0, +) * 2 <= count * 3 else { return nil }
+    return shift
+}
+
+// 按候选位移对齐后，对整个重叠区的纵向边缘复核。两帧任一侧的边缘都计入分母，
+// 防止一侧几乎全白时，少量巧合行在截尾评分中得到零误差。
+private func edgesAgree(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>,
+                        rows: Range<Int>, shift: Int) -> Bool {
+    // 尚未识别的固定栏可能比正文更密。仅排除从两端连续静止、含纹理的条带，
+    // 其内部的空行一起排除。不能跳过正文里零散的相同空行。
+    let stride = sampleWidth * 4
+    func fixedBand(from y: Int, step: Int) -> Int {
+        var length = 0, textured = false
+        while length < rows.count / 4 {
+            let row = y + step * length
+            if memcmp(old + row * stride, new + row * stride, stride) != 0 { break }
+            if !textured && rowDetailPtr(old, row) > 12 { textured = true }
+            length += 1
+        }
+        return textured ? length : 0
+    }
+    let start = rows.lowerBound + fixedBand(from: rows.lowerBound, step: 1) + max(0, -shift)
+    let end = rows.upperBound - fixedBand(from: rows.upperBound - 1, step: -1) - max(0, shift) - 2
+    guard end > start else { return false }
+    var edges = 0, matches = 0, supported = 0
+    var first = end, last = start
+    for y in start..<end {
+        let a = old + (y + shift) * stride
+        let b = new + y * stride
+        let before = matches
+        for x in 4..<(sampleWidth - 4) {
+            let u = verticalEdge(a, x)
+            let v = verticalEdge(b, x)
+            let contrast = max(abs(u), abs(v))
+            if contrast < 16 { continue }
+            edges += 1
+            if abs(u - v) <= max(8, contrast / 3) { matches += 1 }
+        }
+        if matches > before {
+            supported += 1
+            first = min(y, first)
+            last = y
+        }
+    }
+    return supported >= 8 && last - first >= (end - start) / 6 && matches * 3 >= edges * 2
+}
+
+/// 正反方向共用正文特征和一次 FFT：
 /// - `wantReverse == true` 时（手动模式或回退探测）：零额外 FFT 开销产出双向结果；
 /// - `wantReverse == false` 时（自动模式正常步进）：仅在正向命中后按需补算反向用于周期内容消歧；
 /// - `topInset` / `bottomInset`：已知的顶/底固定栏高度，匹配与静止判定均避开固定栏区域。
-func displacementPair(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0) -> (forward: Int?, reverse: Int?) {
-    guard height > 32, old.count == new.count, old.count == height * sampleWidth * 4 else { return (nil, nil) }
+func displacementPair(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0) -> (forward: Int?, reverse: Int?, confirmedByRows: Bool) {
+    guard height > 32, old.count == new.count, old.count == height * sampleWidth * 4 else { return (nil, nil, false) }
     let (effTop, effBottom) = clampedBodyInsets(height: height, topInset: topInset, bottomInset: bottomInset)
     let bodyH = max(1, height - effTop - effBottom)
     return old.withUnsafeBufferPointer { oldBuf in
         new.withUnsafeBufferPointer { newBuf in
             let o = oldBuf.baseAddress!
             let n = newBuf.baseAddress!
-            let stat = stationaryErrors(o, n, height: height, topInset: effTop, bottomInset: effBottom)
-            if stat.raw < 0.6 { return (0, wantReverse ? 0 : nil) }
-
             let maxShift = height - max(32, height / 20)
-            let fwdHit: MatchCandidateResult?
+            let rows = effTop..<(height - effBottom)
+            let voted = distinctRowShift(o, n, rows: rows, maxShift: min(maxShift, bodyH - max(24, bodyH / 20)))
+            if let shift = voted, edgesAgree(o, n, rows: rows, shift: shift) {
+                return shift > 0 ? (shift, nil, true) : (nil, wantReverse ? -shift : nil, true)
+            }
+            let stat = stationaryErrors(o, n, height: height, topInset: effTop, bottomInset: effBottom)
+            if stat.raw < 0.6 { return (0, wantReverse ? 0 : nil, false) }
+            var fwdHit: MatchCandidateResult?
             var revHit: MatchCandidateResult?
             if maxShift <= 64 {
                 let all = Array(1...maxShift)
@@ -582,25 +675,31 @@ func displacementPair(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: 
                 revHit = needRev ? evaluateCandidatesDetailed(n, o, height: height, stationary: stat.raw, candidates: revCands, topInset: effTop, bottomInset: effBottom) : nil
             }
 
-            // 正反向同时命中时的非对称消歧：
-            // 真正的周期内容在正反方向上重叠区与误差旗鼓相当；若正向覆盖大片正文（≥1/3 且 ≥反向 2 倍）
-            // 或正向近乎零误差而反向明显粗糙，则反向属于代码块/表格窄边角偶发误匹配，不应否决正向。
+            // 纹理稀少时仍可由 FFT 定位，但不能推翻明确的行投票，或只凭一小块
+            // 相似的空白/边框大幅裁图。先独立复核，再对称处理两个方向的冲突。
+            func plausible(_ shift: Int) -> Bool {
+                if let voted, voted != shift { return false }
+                return abs(shift) < bodyH / 4 || edgesAgree(o, n, rows: rows, shift: shift)
+            }
+            if let f = fwdHit, !plausible(f.shift) { fwdHit = nil }
+            if let r = revHit, !plausible(-r.shift) { revHit = nil }
             if let f = fwdHit, let r = revHit {
-                let overlapDominates = f.overlap >= r.overlap * 2 && f.overlap >= bodyH / 3 && f.score <= r.score + 0.5
-                let qualityDominates = f.score < 1.0 && r.score > f.score * 3.0 + 1.0 && f.overlap >= r.overlap
-                if overlapDominates || qualityDominates {
-                    revHit = nil
+                func dominates(_ a: MatchCandidateResult, _ b: MatchCandidateResult) -> Bool {
+                    (a.overlap >= b.overlap * 2 && a.overlap >= bodyH / 3 && a.score <= b.score + 0.5) ||
+                    (a.score < 1 && b.score > a.score * 3 + 1 && a.overlap >= b.overlap)
                 }
+                if dominates(f, r) { revHit = nil }
+                else if dominates(r, f) { fwdHit = nil }
             }
 
             let fwd = fwdHit?.shift
             var rev = revHit?.shift
             // 未命中正向真实滚动且正文 90% 行完全静止（仅 ≤10% 局部区域有悬浮按钮淡出或 1–8px 触底微抖动），判定为未滚动。
             if fwd == nil && stat.trimmed < 0.6 && (rev == nil || rev! <= 8) {
-                return (0, wantReverse ? 0 : nil)
+                return (0, wantReverse ? 0 : nil, false)
             }
             if !wantReverse && fwd == nil { rev = nil }
-            return (fwd, rev)
+            return (fwd, rev, false)
         }
     }
 }
@@ -933,9 +1032,7 @@ func detectTopOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int) -
     return min(maxScan, bottom + 1 + 8)
 }
 
-/// 延迟提交尾帧的拼接组装器：
-/// 中间帧总是在同时避开顶部固定栏与底部悬浮区（默认至少留出底部 25%/160px，叠加动态检测值）的安全缝处切割提交，
-/// 保证顶部标题栏、底部悬浮按钮或输入框不会反复印在正文中间；结束时保留尾帧剩余底部。
+/// 已提交的前缀 + 当前视口的未提交后缀。正向和反向拼接都保留完整的末屏底部。
 struct StitchAssembler {
     private(set) var committedParts: [CGImage] = []
     private(set) var tailImage: CGImage?
@@ -943,44 +1040,98 @@ struct StitchAssembler {
     private(set) var topInset: Int = 0
     private(set) var bottomInset: Int = 0
     private(set) var totalHeight: Int = 0
+    private var firstImage: CGImage?
+    private var sealedHeight = 0
 
     var isEmpty: Bool { tailImage == nil }
     var partCount: Int { committedParts.count + (tailImage == nil ? 0 : 1) }
 
     mutating func reset() {
-        committedParts.removeAll()
-        tailImage = nil
-        tailCommittedY = 0
-        topInset = 0
-        bottomInset = 0
-        totalHeight = 0
+        self = StitchAssembler()
     }
 
     mutating func start(with first: CGImage) {
-        committedParts = []
+        reset()
+        firstImage = first
         tailImage = first
-        tailCommittedY = 0
-        topInset = 0
-        bottomInset = 0
         totalHeight = first.height
+    }
+
+    /// 位移为零时仍可收到按钮淡出后的清晰帧，不改变接缝或高度。
+    mutating func refreshTail(_ image: CGImage) -> Bool {
+        guard let tail = tailImage, tail.width == image.width, tail.height == image.height else { return false }
+        if firstImage === tail { firstImage = image }
+        tailImage = image
+        return true
+    }
+
+    // 接缝可以退到上一个分段内。此时先取回那一段，再一次性修改前缀。
+    func needsPreviousSegment(reversing shift: Int) -> Bool {
+        guard let tail = tailImage else { return false }
+        return sealedHeight > 0 && (totalHeight - shift < tail.height - tail.height / 2 ||
+                                    sealedHeight + totalHeight - shift <= tail.height)
+    }
+
+    /// 从末尾裁掉 shift 行，以新视口重建尾部。超出起点时保持原始首屏及其匹配基准。
+    mutating func rewind(to image: CGImage, shift: Int, restoring segment: CGImage? = nil) -> Bool {
+        guard let tail = tailImage, image.width == tail.width, image.height == tail.height,
+              shift > 0, shift < image.height, let firstImage else { return false }
+        guard needsPreviousSegment(reversing: shift) == (segment != nil) else { return false }
+        if let segment, segment.width != image.width || segment.height > sealedHeight { return false }
+        let height = image.height
+        let newHeight = sealedHeight + totalHeight - shift
+        if newHeight <= height {
+            guard sealedHeight == (segment?.height ?? 0) else { return false }
+            start(with: newHeight == height ? image : firstImage)
+            return true
+        }
+        let remaining = (segment?.height ?? 0) + totalHeight - shift
+        let oldBoundary = (segment?.height ?? 0) + totalHeight - height + tailCommittedY
+        // 只缩短前缀，避免把新帧的固定标题或滚动按钮带入已确认的正文。
+        let origin = remaining - height
+        let boundary = oldBoundary <= origin + height / 2 ? oldBoundary : max(0, origin + height / 3)
+        guard boundary >= 0, boundary - origin < height else { return false }
+        var parts = committedParts
+        if let segment { parts.insert(segment, at: 0) }
+        var end = oldBoundary
+        while end > boundary {
+            guard let last = parts.popLast() else { return false }
+            end -= last.height
+            if end < boundary {
+                guard let prefix = last.cropping(to: CGRect(x: 0, y: 0, width: last.width, height: boundary - end)) else { return false }
+                parts.append(prefix)
+            }
+        }
+        committedParts = parts
+        sealedHeight -= segment?.height ?? 0
+        tailImage = image
+        tailCommittedY = boundary - origin
+        totalHeight = remaining
+        return true
     }
 
     @discardableResult
     mutating func append(_ image: CGImage, shift: Int, detectedBottomInset: Int = 0, detectedTopInset: Int = 0) -> Bool {
         guard shift > 0, shift < image.height,
               let tail = tailImage, tail.width == image.width, tail.height == image.height else { return false }
-        let defaultReserve = min(image.height / 4, 160)
         if detectedBottomInset > 0 {
             bottomInset = max(bottomInset, min(detectedBottomInset, min(image.height / 3, 440)))
         }
         if detectedTopInset > 0 {
             topInset = max(topInset, min(detectedTopInset, min(image.height / 5, 240)))
         }
-        let avoidBottom = max(defaultReserve, bottomInset)
-        // 在旧帧中选择安全切割点 oldY：尽量 ≤ height - avoidBottom，
-        // 同时保证 oldY ≥ tailCommittedY 且新帧接续点 newY = oldY - shift ≥ topInset（避免把顶部固定栏印入正文）。
-        let minOldY = max(tailCommittedY, shift + topInset)
-        let oldY = min(image.height, max(minOldY, image.height - avoidBottom))
+        // 96 列采样可能只命中白底圆钮的一小段，甚至只看到输入框。
+        // 在可用重叠正文中部交接，给两侧都留出余量，不沿检测到的按钮边缘下刀。
+        let start = shift + topInset
+        // 大步滚动时重叠区较窄，仍优先避开下方四分之一，并给新帧顶部留出空间。
+        let reserve = min(image.height / 4, max(0, image.height - start) * 3 / 4)
+        let end = image.height - max(bottomInset, reserve)
+        let middle = start + max(0, end - start) / 2
+        // 小步滚动时沿用已有接缝，只移动尾帧起点。画面和高度逐帧生效，
+        // 累积到足够宽的条带或接近新帧顶栏时才切出新片段。
+        let minStrip = min(120, image.height / 5)
+        let keepSeam = tailCommittedY >= start && middle - tailCommittedY < minStrip
+        let oldY = keepSeam ? tailCommittedY : min(image.height, max(tailCommittedY, middle))
         let newY = oldY - shift
         if oldY > tailCommittedY {
             let stripHeight = oldY - tailCommittedY
@@ -993,18 +1144,15 @@ struct StitchAssembler {
         return true
     }
 
-    /// 返回按从上到下顺序排列的所有完整片段（已提交片段 + 尾帧未提交底部）。
+    /// HUD 和导出共用同一段尾帧，回退后也使用相同的接缝。
+    var tailStrip: CGImage? {
+        guard let tail = tailImage, tailCommittedY > 0 else { return tailImage }
+        return tail.cropping(to: CGRect(x: 0, y: tailCommittedY, width: tail.width, height: tail.height - tailCommittedY))
+    }
+
     func allParts() -> [CGImage] {
-        guard let tail = tailImage else { return committedParts }
-        if tailCommittedY <= 0 {
-            return committedParts + [tail]
-        }
-        let rem = tail.height - tailCommittedY
-        guard rem > 0,
-              let endStrip = tail.cropping(to: CGRect(x: 0, y: tailCommittedY, width: tail.width, height: rem)) else {
-            return committedParts
-        }
-        return committedParts + [endStrip]
+        guard let tailStrip else { return committedParts }
+        return committedParts + [tailStrip]
     }
 
     /// 封存当前已提交片段为独立分段（不动尾帧与底部避让状态），用于在超长截图时无感切段落盘。
@@ -1040,6 +1188,7 @@ struct StitchAssembler {
         guard !sealed.isEmpty else { return nil }
         committedParts = carry
         totalHeight -= splitY
+        sealedHeight += splitY
         return sealed
     }
 }
