@@ -6,6 +6,7 @@
 *.app
 .build/
 .swiftpm/
+/dist/
 
 # Xcode
 xcuserdata/
