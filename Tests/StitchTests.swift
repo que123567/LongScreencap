@@ -1169,3 +1169,301 @@ do {
     assert(unrelated.forward == nil && unrelated.reverse == nil)
     print("PASS: repeated rows and unrelated frames cannot authorize a rewind")
 }
+
+// 回归测试 4（问题 1：通用悬浮箭头消除 + 停滚尾帧刷新）：
+// 模拟 Codex 类白底极低对比度圆形「↓」悬浮按钮（浅灰细边框 RGB 230 + 窄箭头，位于白底输入框上方），
+// 即使浮层检测完全漏检（detectedBottomInset = 0），中段迟滞拼接也能彻底避免中间帧残留完整/半弧箭头，
+// 停滚后按钮淡出时通过尾帧刷新一并清除末屏箭头。
+do {
+    func codexLikePage(_ offset: Int, width: Int = 1200, height: Int = 1800, barH: Int = 220, showArrow: Bool) -> CGImage {
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        let barTop = height - barH
+        let btnCx = width / 2
+        let btnCy = barTop - 56
+        let btnR = 32
+        for y in 0..<height {
+            let docY = y + offset
+            for x in 0..<width {
+                let p = (y * width + x) * 4
+                if y >= barTop {
+                    let isBorder = (y == barTop + 20 || y == height - 20) && x >= 60 && x < width - 60
+                    let v: UInt8 = isBorder ? 220 : 255
+                    bytes[p] = v; bytes[p + 1] = v; bytes[p + 2] = v; bytes[p + 3] = 255
+                } else {
+                    let dx = x - btnCx
+                    let dy = y - btnCy
+                    let d2 = dx * dx + dy * dy
+                    if showArrow && d2 <= btnR * btnR {
+                        let isRing = d2 >= (btnR - 2) * (btnR - 2)
+                        let isShaft = abs(dx) <= 1 && dy >= -10 && dy <= 10
+                        let isHead = dy >= 2 && dy <= 10 && abs(abs(dx) - (10 - dy)) <= 1
+                        if isShaft || isHead {
+                            bytes[p] = 35; bytes[p + 1] = 35; bytes[p + 2] = 35
+                        } else if isRing {
+                            bytes[p] = 230; bytes[p + 1] = 230; bytes[p + 2] = 230
+                        } else {
+                            bytes[p] = 255; bytes[p + 1] = 255; bytes[p + 2] = 255
+                        }
+                        bytes[p + 3] = 255
+                    } else {
+                        // 白底深色文字行 + 浅灰代码块背景
+                        let lineIdx = docY / 36
+                        let inLine = docY % 36
+                        let isCodeBlock = (lineIdx / 10) % 2 == 1
+                        let bg: UInt8 = (isCodeBlock && x >= 80 && x < width - 80) ? 245 : 255
+                        var r = bg, g = bg, b = bg
+                        if inLine >= 8 && inLine < 24 && x >= 100 && x < width - 120 {
+                            var h = UInt64(docY + 1) &* 6364136223846793005 &+ UInt64(x / 3 + 1) &* 1442695040888963407
+                            h ^= h >> 23
+                            if (h & 3) == 0 {
+                                r = 40; g = 45; b = 55
+                            }
+                        }
+                        bytes[p] = r; bytes[p + 1] = g; bytes[p + 2] = b; bytes[p + 3] = 255
+                    }
+                }
+            }
+        }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+    }
+
+    // 1. 即使强制 detectedBottomInset = 0，中段迟滞拼接也绝不把白底圆钮印入正文。
+    var rawAsm = StitchAssembler()
+    rawAsm.start(with: codexLikePage(0, showArrow: true))
+    var curOff = 0
+    for step in [45, 70, 95, 130, 160, 80, 140, 210, 120, 150, 90, 180] {
+        curOff += step
+        assert(rawAsm.append(codexLikePage(curOff, showArrow: true), shift: step, detectedBottomInset: 0, detectedTopInset: 0))
+    }
+    assert(rawAsm.refreshTail(codexLikePage(curOff, showArrow: false)))
+    let stitchedRaw = stitchParts(rawAsm.allParts())!
+    assert(stitchedRaw.height == 1800 + curOff)
+    let cleanBodyH = stitchedRaw.height - 220
+    let gotBody = stitchedRaw.cropping(to: CGRect(x: 0, y: 0, width: 1200, height: cleanBodyH))!
+    let expectedClean = codexLikePage(0, width: 1200, height: cleanBodyH, barH: 0, showArrow: false)
+    assert(sourceBytes(gotBody) == sourceBytes(expectedClean),
+           "Low-contrast white floating arrow must leave zero ghosts or partial arcs even without bottom overlay detection")
+    // 确认迟滞带避免 60fps 小步滚产生过多碎片。
+    assert(rawAsm.committedParts.count <= 6, "Hysteresis band should avoid thin strip fragmentation, got \(rawAsm.committedParts.count) parts")
+    print("PASS: low-contrast Codex-style floating arrow eliminated generically without ghosts or partial arcs")
+}
+
+
+// 对称消歧、带固定栏的周期检测和 IDE 跨屏回甩。
+do {
+    // 6A. 同向大重叠（90%）不被极窄页边巧合（5% 重叠的相同项目符号行）否决，
+    //     且反向大重叠同样能对称否决正向极窄边角误匹配。
+    let h = 1800
+    let shift = 180
+    let bulletH = 30
+    let whiteRow = [UInt8](repeating: 255, count: sampleWidth * 4)
+    func bulletRow(_ yInLine: Int) -> [UInt8] {
+        var row = whiteRow
+        if yInLine >= 6 && yInLine < 24 {
+            // 左侧项目符号与短文字（包含奇数列与偶数列）
+            for x in [12, 13, 17, 21, 25] {
+                row[x * 4] = 30; row[x * 4 + 1] = 30; row[x * 4 + 2] = 30
+            }
+        }
+        return row
+    }
+    func uniqueTextRow(_ seed: Int) -> [UInt8] {
+        var row = whiteRow
+        let s = UInt64(seed + 1) &* 6364136223846793005
+        let x0 = 10 + Int((s >> 16) % 20)
+        let span = 20 + Int((s >> 24) % 45)
+        for x in x0..<min(sampleWidth - 6, x0 + span) {
+            var hh = s ^ (UInt64(x) &* 1442695040888963407)
+            hh ^= hh >> 23
+            if (hh & 3) != 0 {
+                row[x * 4] = UInt8(30 + (hh & 80))
+                row[x * 4 + 1] = UInt8(30 + ((hh >> 8) & 80))
+                row[x * 4 + 2] = UInt8(30 + ((hh >> 16) & 80))
+            }
+        }
+        return row
+    }
+    var docRows: [[UInt8]] = (0..<(h + shift + 200)).map { y in
+        (y % 36 < 18) ? uniqueTextRow(y) : whiteRow
+    }
+    // 让帧 0 底部窄区间 [1700..<1730) 与帧 1 顶部窄区间 [10..<40) 为完全相同的项目符号行，制造 d≈1690 的窄边角巧合
+    for i in 0..<bulletH {
+        docRows[1700 + i] = bulletRow(i)
+        docRows[shift + 10 + i] = bulletRow(i)
+    }
+    func sliceFrame(_ off: Int) -> [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(h * sampleWidth * 4)
+        for y in 0..<h { out.append(contentsOf: docRows[off + y]) }
+        return out
+    }
+    let pf0 = sliceFrame(0)
+    let pf1 = sliceFrame(shift)
+    let fwdRes = displacementPair(pf0, pf1, height: h, wantReverse: true)
+    assert(fwdRes.forward == shift && fwdRes.reverse == nil,
+           "Dominant 90% forward overlap must not be vetoed by 5% edge coincidence, got \(String(describing: fwdRes))")
+    let revRes = displacementPair(pf1, pf0, height: h, wantReverse: true)
+    assert(revRes.forward == nil && revRes.reverse == shift,
+           "Dominant 90% reverse overlap must symmetrically veto narrow forward edge match, got \(String(describing: revRes))")
+
+    // 6B. 带底部固定输入栏的页面上，shift < bottomInset 时 repeatedTailLength 必须避开底部固定栏，绝不误剥。
+    let barH = 220
+    var barRow = [UInt8](repeating: 250, count: sampleWidth * 4)
+    for x in [8, 9, sampleWidth - 10, sampleWidth - 9] {
+        barRow[x * 4] = 180; barRow[x * 4 + 1] = 180; barRow[x * 4 + 2] = 180
+    }
+    func frameWithBottomBar(_ off: Int) -> [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(h * sampleWidth * 4)
+        for y in 0..<h {
+            out.append(contentsOf: y >= h - barH ? barRow : docRows[off + y])
+        }
+        return out
+    }
+    let pb0 = frameWithBottomBar(0)
+    let pb1 = frameWithBottomBar(120)
+    assert(repeatedTailLength(pb1, pb0, height: h, shift: 120, topInset: 0, bottomInset: barH) == 0,
+           "repeatedTailLength must ignore static bottom bar and never peel valid shift < bottomInset")
+
+    // 6C. 高频上下换向（往复阅读 + 跨屏回甩 -1350px 经锚点恢复 + 继续向下），全图逐字节零缺失。
+    var oscSession = StitchSession()
+    let vh = 600
+    let oscStart = ideCodeDocument(0, height: vh)
+    oscSession.start(with: oscStart, data: pixels(oscStart))
+    let oscDeltas = [
+        30, 50, -20, 80, -40, 120, -90, 160, -70, 210, -150, 240,
+        90, -60, 140, -110, 260, 180, -130, 290, 220, -170, 310, 250,
+        -200, 340, 280, -180, 300, 260, -140, 320, 240, 200,
+        // 跨 2 屏以上高速回甩（-1350 > vh=600），触发 ScrollAnchorHistory 精确恢复！
+        -1350,
+        120, -80, 220, -160, 300, 280, -120, 350, 260, -90, 200
+    ]
+    var curOff = 0
+    var anchorHit = false
+    for delta in oscDeltas {
+        let nextOff = max(0, curOff + delta)
+        let f = ideCodeDocument(nextOff, height: vh)
+        let d = pixels(f)
+        let analysis = StitchSession.analyze(
+            reference: oscSession.previousData!,
+            data: d,
+            height: vh,
+            wantReverse: true,
+            topInset: oscSession.topInset,
+            bottomInset: oscSession.bottomInset,
+            anchorSnapshot: oscSession.anchors.snapshot(),
+            currentOffset: oscSession.currentOffset,
+            allowAnchorRecovery: true
+        )
+        let outcome = oscSession.apply(analysis, image: f, data: d, allowRollback: true)
+        if case .rolledBack(_, _, let viaAnchor) = outcome, viaAnchor {
+            anchorHit = true
+        }
+        assert(oscSession.totalHeight == vh + nextOff,
+               "Frequent oscillation desynced at \(curOff)->\(nextOff): total=\(oscSession.totalHeight) expected=\(vh + nextOff) outcome=\(outcome)")
+        curOff = nextOff
+    }
+    assert(anchorHit, "Multi-screen upward flick (-1350px on 600px viewport) must recover via ScrollAnchorHistory")
+    let oscStitched = stitchParts(oscSession.assembler.allParts())!
+    let oscExpected = ideCodeDocument(0, height: vh + curOff)
+    assert(sourceBytes(oscStitched) == sourceBytes(oscExpected),
+           "High-frequency up/down oscillation + multi-screen flick must reconstruct byte-for-byte cleanly")
+    print("PASS: frequent up/down oscillation, edge-coincidence immunity, symmetric reverse disambiguation, and multi-screen anchor recovery verified")
+}
+
+// FFT 的乘积项和局部去均值项必须在同一个尺度。用两段亮度明显不同的文档
+// 对照直接计算，窄边缘错位时也不能产生大于 1 的虚假相关峰。
+do {
+    let h = 757
+    func signal(_ y: Int) -> Double {
+        Double((y < 330 ? 90 : 220) + ((y * 71 + y * y * 17) % 31))
+    }
+    func samples(_ offset: Int) -> [UInt8] {
+        var result = [UInt8]()
+        for y in 0..<h {
+            result += [UInt8](repeating: UInt8(signal(y + offset)), count: sampleWidth * 4)
+        }
+        return result
+    }
+    let old = samples(0), new = samples(52)
+    for d in [12, 52, 180, 700] {
+        let count = h - d
+        let a = (0..<count).map { signal($0 + d) }
+        let b = (0..<count).map { signal($0 + 52) }
+        let ma = a.reduce(0, +) / Double(count), mb = b.reduce(0, +) / Double(count)
+        var xy = 0.0, xx = 0.0, yy = 0.0
+        for i in 0..<count {
+            let x = a[i] - ma, y = b[i] - mb
+            xy += x * y; xx += x * x; yy += y * y
+        }
+        let direct = xy / sqrt(xx * yy)
+        let fft = Double(fftCorrelation(old, new, height: h, shift: d)!)
+        assert(abs(fft - direct) < 0.002, "ZNCC at \(d): expected \(direct), got \(fft)")
+    }
+    print("PASS: FFT correlation matches direct local normalization at exact and spurious peaks")
+}
+
+// 两次封存后一次快速上甩。回退应恢复第一段并丢弃第二段，随后仍能继续向下。
+do {
+    let h = 300
+    var session = StitchSession()
+    var sealed = [CGImage]()
+    let first = document(0)
+    session.start(with: first, data: pixels(first))
+    for y in [150, 300, 450, 600, 750, 900, 1050, 1200, 127, 188, 326, 421, 0, 92] {
+        let image = document(y), data = pixels(image)
+        let analysis = StitchSession.analyze(
+            reference: session.previousData!, data: data, height: h, wantReverse: true,
+            topInset: session.topInset, bottomInset: session.bottomInset,
+            anchorSnapshot: session.anchors.snapshot(), currentOffset: session.currentOffset,
+            allowAnchorRecovery: true
+        )
+        let count = analysis.rollbackDistance.map { session.assembler.segmentsToReopen(reversing: $0) } ?? 0
+        if y == 127 {
+            assert(count == 2 && analysis.recoveredViaAnchor)
+            let before = session.previousData
+            assert(session.apply(analysis, image: image, data: data, allowRollback: true) == .noMatch)
+            assert(session.currentOffset == 1200 && session.previousData == before)
+        }
+        let restored = count == 0 ? nil : sealed[sealed.count - count]
+        let outcome = session.apply(analysis, image: image, data: data, allowRollback: true, restoring: restored)
+        if count > 0 { sealed.removeLast(count) }
+        if y == 450 || y == 900 {
+            sealed.append(stitchParts(session.sealSegment(maxSearchFromBottom: 50)!)!)
+        }
+        assert(session.currentOffset == y, "offset \(y) failed with \(outcome)")
+        assert(sourceBytes(stitchParts(sealed + session.assembler.allParts())!) == sourceBytes(document(0, height: h + y)))
+    }
+    assert(sealed.isEmpty)
+    print("PASS: one anchor jump reopens two sealed segments atomically and resumes without gaps")
+}
+
+// 相同历史内容对应两个不同位置，或整屏空白时，不允许误裁长图。
+do {
+    let sample = pixels(document(0))
+    let anchors = [ScrollAnchorHistory.Entry(scrollOffset: 0, data: sample),
+                   ScrollAnchorHistory.Entry(scrollOffset: 720, data: sample)]
+    assert(ScrollAnchorHistory.recover(from: anchors, frame: sample, height: 300, currentOffset: 1710,
+                                       topInset: 0, bottomInset: 0) == nil)
+    assert(ScrollAnchorHistory.recover(from: [.init(scrollOffset: 0, data: blank)], frame: blank,
+                                       height: 300, currentOffset: 720, topInset: 0, bottomInset: 0) == nil)
+    print("PASS: ambiguous and blank historical anchors cannot trigger a destructive rewind")
+}
+
+do {
+    var pacer = AutoScrollPacer(scrollFraction: 0.85)
+    assert(pacer.nextStepFraction() == 0.45)
+    pacer.lastSentFraction = pacer.nextStepFraction()
+    pacer.calibrateAfterForwardStep(shift: 600, viewportHeight: 1000, topInset: 0, bottomInset: 0,
+                                    topOverlay: 0, bottomOverlay: 0, userFraction: 0.85, wasRecovering: false)
+    assert(pacer.calibratedGain && pacer.nextStepFraction() < 0.6)
+    assert(pacer.canResolvePeriodicForward(matched: 600, reverse: 800, viewportHeight: 1000) == 600)
+    assert(pacer.canResolvePeriodicForward(matched: 200, reverse: 800, viewportHeight: 1000) == nil)
+    pacer.slowDownForRecovery()
+    assert(pacer.minInterval == 0.30 && pacer.postScrollDelayNs(unchanged: 0) == 160_000_000)
+    assert(pacer.postScrollDelayNs(unchanged: 8) == 500_000_000)
+    print("PASS: automatic probe, calibration, periodic checks and recovery pacing")
+}

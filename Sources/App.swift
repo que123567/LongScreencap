@@ -81,8 +81,9 @@ struct SealedSegment: Sendable {
     weak var activeSession: CaptureSession?
     var overlays: [NSWindow] = []
     var task: Task<Void, Never>?, filter: SCContentFilter?, config: SCStreamConfiguration?
-    // 延迟提交尾帧的拼接组装器 + 缓存的当前段合成图；previous 仅在成功拼接后推进。
-    var stitcher = StitchAssembler(), previous: [UInt8]?, totalHeight = 0
+    var stitchSession = StitchSession()
+    var stitcher: StitchAssembler { stitchSession.assembler }
+    var totalHeight: Int { stitchSession.totalHeight }
     var cachedStitchedImage: CGImage?
     // 超长截图自动切段落盘：已封存分段 + 后台写盘中的任务 + 累计已封存高度。
     var sealedSegments: [SealedSegment] = []

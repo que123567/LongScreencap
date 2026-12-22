@@ -1288,7 +1288,7 @@ extension App: NSWindowDelegate {
 
     func clearResult() {
         clearSealedSegments()
-        stitcher.reset(); cachedStitchedImage = nil; previous = nil; totalHeight = 0; stopReason = ""
+        stitchSession.reset(); cachedStitchedImage = nil; stopReason = ""
         lastCaptureSaved = false
         previewTempDragTask?.cancel()
         previewTempDragTask = nil

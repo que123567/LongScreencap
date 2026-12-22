@@ -79,9 +79,9 @@ private func rowErrorPtr(_ a: UnsafePointer<UInt8>, _ ay: Int, _ b: UnsafePointe
         sum += abs(Int(aRow[p]) - Int(bRow[p]))
         sum += abs(Int(aRow[p + 1]) - Int(bRow[p + 1]))
         sum += abs(Int(aRow[p + 2]) - Int(bRow[p + 2]))
-        x += 2
+        x += 1
     }
-    return Double(sum) / Double((sampleWidth - 8) / 2 * 3)
+    return Double(sum) / Double((sampleWidth - 8) * 3)
 }
 
 func rowError(_ a: [UInt8], _ ay: Int, _ b: [UInt8], _ by: Int) -> Double {
@@ -125,6 +125,8 @@ private final class FFTWorkspace {
     var padded: [Float]
     var sigA: [Float] = []
     var sigB: [Float] = []
+    var prefixA1: [Float] = []
+    var prefixB1: [Float] = []
     var prefixA2: [Float] = []
     var prefixB2: [Float] = []
     var corrFwd: [Float] = []
@@ -153,6 +155,8 @@ private final class FFTWorkspace {
             sigB = [Float](repeating: 0, count: bands * height)
         }
         if prefixA2.count < height + 1 {
+            prefixA1 = [Float](repeating: 0, count: height + 1)
+            prefixB1 = [Float](repeating: 0, count: height + 1)
             prefixA2 = [Float](repeating: 0, count: height + 1)
             prefixB2 = [Float](repeating: 0, count: height + 1)
         }
@@ -195,16 +199,19 @@ private final class FFTWorkspacePool {
     }
 }
 
-/// 从归一化互相关曲线中用非极大值抑制（NMS）选出最多 8 个彼此间隔 >= 4px 的独立峰，
-/// 并为最高峰补充 ±1 邻点以防量化偏差。既保留所有周期次优峰供歧义守卫检验，又把精算候选数从 24 降至 ~9。
+/// 从归一化互相关曲线中用非极大值抑制（NMS）选出最多 10 个彼此间隔 >= 4px 的独立峰，
+/// 并为最高峰补充 ±1 邻点以防量化偏差。既保留所有周期次优峰供歧义守卫检验，又防止边角次峰挤掉真实位移。
 private func selectPeakCandidates(corr: [Float], energyA: [Float], energyB: [Float], maxShift: Int) -> [Int] {
     var topPeaks: [(Int, Float)] = []
-    topPeaks.reserveCapacity(9)
-    let limit = 8
+    topPeaks.reserveCapacity(11)
+    let limit = 10
 
     for d in 1...maxShift {
-        let denom = sqrtf(energyA[d] * energyB[d])
-        guard denom > 1e-3 else { continue }
+        let ea = energyA[d]
+        let eb = energyB[d]
+        guard ea > 1e-2 && eb > 1e-2 else { continue }
+        let denom = sqrtf(ea * eb)
+        guard denom > 1e-2 else { continue }
         let ncc = corr[d] / denom
         if topPeaks.count == limit && ncc <= topPeaks[limit - 1].1 { continue }
 
@@ -241,7 +248,7 @@ private func selectPeakCandidates(corr: [Float], energyA: [Float], energyB: [Flo
 /// 2 分区 1D 归一化互相关（基于 vDSP 实数 FFT），O(H log H) 单次 FFT 同时产出正向与反向候选峰。
 /// 正向滞后 +d 位于 IFFT 输出的 [d]，反向滞后 -r 位于循环卷积后半段 [N - r]，反向候选零额外 FFT 开销。
 /// 传入已知的 `topInset` / `bottomInset` 时，仅在纯正文行区间计算相关性，避免顶/底固定栏污染峰值。
-private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, maxShift: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0) -> (forward: [Int], reverse: [Int]) {
+private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, maxShift: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0, inspect: (([Float], [Float], [Float]) -> Void)? = nil) -> (forward: [Int], reverse: [Int]) {
     let bodyH = height - topInset - bottomInset
     let effMaxShift = min(maxShift, bodyH - max(24, bodyH / 20))
     guard bodyH > 32, effMaxShift >= 1 else { return ([], []) }
@@ -326,29 +333,47 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
         let mA = meansA[band]
         let mB = meansB[band]
         let base = band * bodyH
+        var sumA1: Float = 0
+        var sumB1: Float = 0
         var accA: Float = 0
         var accB: Float = 0
+        ws.prefixA1[0] = 0
+        ws.prefixB1[0] = 0
         ws.prefixA2[0] = 0
         ws.prefixB2[0] = 0
         for y in 0..<bodyH {
+            // 先减整帧均值改善浮点精度，再在每个滞后窗口用 prefix1 精确扣除局部均值得到严格局部 ZNCC，
+            // 避免首尾留白主导候选峰。
             let va = ws.sigA[base + y] - mA
             let vb = ws.sigB[base + y] - mB
             ws.sigA[base + y] = va
             ws.sigB[base + y] = vb
+            sumA1 += va
+            sumB1 += vb
             accA += va * va
             accB += vb * vb
+            ws.prefixA1[y + 1] = sumA1
+            ws.prefixB1[y + 1] = sumB1
             ws.prefixA2[y + 1] = accA
             ws.prefixB2[y + 1] = accB
         }
         if accA < 1e-3 || accB < 1e-3 { continue }
         for d in 1...effMaxShift {
-            ws.energyAFwd[d] += accA - ws.prefixA2[d]
-            ws.energyBFwd[d] += ws.prefixB2[bodyH - d]
+            let invLen = 1.0 / Float(bodyH - d)
+            let sA = sumA1 - ws.prefixA1[d]
+            let sB = ws.prefixB1[bodyH - d]
+            ws.energyAFwd[d] += max(0, (accA - ws.prefixA2[d]) - sA * sA * invLen)
+            ws.energyBFwd[d] += max(0, ws.prefixB2[bodyH - d] - sB * sB * invLen)
+            ws.corrFwd[d] -= sA * sB * invLen
         }
         if wantReverse {
             for r in 1...effMaxShift {
-                ws.energyARev[r] += ws.prefixA2[bodyH - r]
-                ws.energyBRev[r] += accB - ws.prefixB2[r]
+                let invLen = 1.0 / Float(bodyH - r)
+                let sA = ws.prefixA1[bodyH - r]
+                let sB = sumB1 - ws.prefixB1[r]
+                ws.energyARev[r] += max(0, ws.prefixA2[bodyH - r] - sA * sA * invLen)
+                ws.energyBRev[r] += max(0, (accB - ws.prefixB2[r]) - sB * sB * invLen)
+                ws.corrRev[r] -= sA * sB * invLen
             }
         }
 
@@ -403,7 +428,9 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
                 }
             }
 
-            let scale = 0.5 / Float(n)
+            // 两次 vDSP 实数正变换各放大两倍。乘积还原为行点积后，
+            // 才能与上面扣除的局部均值项使用相同量纲。
+            let scale = 0.25 / Float(n)
             for d in 1...effMaxShift {
                 ws.corrFwd[d] += dst[d] * scale
             }
@@ -415,10 +442,29 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
         }
     }
 
+    inspect?(ws.corrFwd, ws.energyAFwd, ws.energyBFwd)
     let fwd = selectPeakCandidates(corr: ws.corrFwd, energyA: ws.energyAFwd, energyB: ws.energyBFwd, maxShift: effMaxShift)
     let rev = wantReverse ? selectPeakCandidates(corr: ws.corrRev, energyA: ws.energyARev, energyB: ws.energyBRev, maxShift: effMaxShift) : []
     return (fwd, rev)
 }
+
+#if STITCH_TESTS
+// 复核真实 FFT 输出，而不是在测试里重新实现一份加速算法。
+func fftCorrelation(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int) -> Float? {
+    guard old.count == height * sampleWidth * 4, new.count == old.count,
+          shift > 0, shift <= height - max(32, height / 20) else { return nil }
+    var result: Float?
+    old.withUnsafeBufferPointer { a in
+        new.withUnsafeBufferPointer { b in
+            _ = fftShortlistPair(a.baseAddress!, b.baseAddress!, height: height, maxShift: shift, wantReverse: true) { corr, ea, eb in
+                let denominator = sqrtf(ea[shift] * eb[shift])
+                if denominator > 0.01 { result = corr[shift] / denominator }
+            }
+        }
+    }
+    return result
+}
+#endif
 
 /// 夹紧传入的顶/底固定栏高度，保证正文有效匹配区至少占视口 40% 且 ≥ 48px。
 private func clampedBodyInsets(height: Int, topInset: Int, bottomInset: Int) -> (top: Int, bottom: Int) {
@@ -473,12 +519,30 @@ private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePo
     // -1: 未计算, 0: 无细节, 1: 有细节
     var detailCache = [Int8](repeating: -1, count: height)
     var errors: [Double] = []
+    var sampledRows: [Int] = []
     errors.reserveCapacity(128)
+    sampledRows.reserveCapacity(128)
     let minRow = max(4, topInset)
     let bottomMargin = max(4, bottomInset)
+    let bodyH = max(1, (height - bottomMargin) - minRow)
+
+    func hasVerticalVariation(_ rows: [Int], range: Range<Int>) -> Bool {
+        guard range.count >= 4 else { return false }
+        var varyingPairs = 0
+        var prev = rows[range.lowerBound]
+        for i in (range.lowerBound + 1)..<range.upperBound {
+            let cur = rows[i]
+            if rowErrorPtr(n, prev, n, cur) > 2.0 {
+                varyingPairs += 1
+            }
+            prev = cur
+        }
+        return varyingPairs >= max(3, (range.count - 1) / 4)
+    }
 
     func score(_ d: Int) -> Double {
         errors.removeAll(keepingCapacity: true)
+        sampledRows.removeAll(keepingCapacity: true)
         let limit = height - d - bottomMargin
         let span = limit - minRow
         guard span >= 16 else { return .infinity }
@@ -492,6 +556,7 @@ private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePo
             }
             if flag == 1 {
                 errors.append(rowErrorPtr(o, row + d, n, row))
+                sampledRows.append(row)
             }
             row += rowStep
         }
@@ -499,7 +564,7 @@ private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePo
         let nErr = errors.count
         // 先保留按行顺序排列的副本前，检查顶/底连续 ≤30% 边缘突发悬浮遮挡（稀疏留白页滤掉空白行后，
         // 物理 10%~15% 高的满纹理悬浮条在有效纹理行中占比可达 20%~28%）。
-        // 仅当其余连续 70%（≥16 行）正文几乎像素级吻合（均值 < 1.5）时才启用，绝不误放周期性分散标记行。
+        // 仅当其余连续 70%（≥16 行）正文几乎像素级吻合（均值 < 1.5）且具备真实纵向内容变化（非纯色代码块/留白盒）时才启用。
         var edgeTrimMean = Double.infinity
         if nErr >= 24 {
             let keep = max(16, nErr * 7 / 10)
@@ -509,9 +574,11 @@ private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePo
             var tailSum = 0.0
             for i in (nErr - keep)..<nErr { tailSum += errors[i] }
             let mTail = tailSum / Double(keep)
-            let bestEdge = min(mHead, mTail)
-            if bestEdge < 1.5 {
-                edgeTrimMean = bestEdge
+            if mHead < 1.5 && hasVerticalVariation(sampledRows, range: 0..<keep) {
+                edgeTrimMean = min(edgeTrimMean, mHead)
+            }
+            if mTail < 1.5 && hasVerticalVariation(sampledRows, range: (nErr - keep)..<nErr) {
+                edgeTrimMean = min(edgeTrimMean, mTail)
             }
         }
         errors.sort()
@@ -527,24 +594,29 @@ private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePo
 
     var bestD = 0
     var bestScore = Double.infinity
-    var scored: [(Int, Double)] = []
+    var scored: [(shift: Int, score: Double, overlap: Int)] = []
     scored.reserveCapacity(candidates.count)
     for c in candidates {
         let s = score(c)
-        scored.append((c, s))
+        let ov = max(0, (height - c - bottomMargin) - minRow)
+        scored.append((c, s, ov))
         if s < bestScore {
             bestScore = s
             bestD = c
         }
     }
     guard bestScore < 5, bestScore < stationary * 0.5 else { return nil }
+    let bestOverlap = max(0, (height - bestD - bottomMargin) - minRow)
     var alternative = Double.infinity
-    for (c, s) in scored where abs(c - bestD) > 3 {
-        if s < alternative { alternative = s }
+    for item in scored where abs(item.shift - bestD) > 3 {
+        // 同向重叠优势守卫：当最优候选覆盖大面积正文（≥1/3 正文且 ≥竞争者 3 倍）且误差不劣于对方时，
+        // 视对方为页边极窄区域的偶发巧合（如两行相同项目符号或代码块顶边），不让窄边角巧合否决整屏真匹配。
+        let bestDominates = bestOverlap >= item.overlap * 3 && bestOverlap >= bodyH / 3 && bestScore <= item.score + 0.5
+        if bestDominates { continue }
+        if item.score < alternative { alternative = item.score }
     }
     guard alternative > bestScore + 0.6 else { return nil } // Repeated patterns have no unique seam.
-    let overlap = max(0, (height - bestD - bottomMargin) - minRow)
-    return MatchCandidateResult(shift: bestD, score: bestScore, overlap: overlap)
+    return MatchCandidateResult(shift: bestD, score: bestScore, overlap: bestOverlap)
 }
 
 private func evaluateCandidates(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, stationary: Double, candidates: [Int], topInset: Int = 0, bottomInset: Int = 0) -> Int? {
@@ -640,6 +712,20 @@ private func edgesAgree(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>
     return supported >= 8 && last - first >= (end - start) / 6 && matches * 3 >= edges * 2
 }
 
+/// 历史锚点必须有大面积可复核的重叠，静止判定本身不能证明是同一页。
+func anchorMatches(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int,
+                   topInset: Int, bottomInset: Int) -> Bool {
+    guard old.count == new.count, old.count == height * sampleWidth * 4, height > 32 else { return false }
+    let (top, bottom) = clampedBodyInsets(height: height, topInset: topInset, bottomInset: bottomInset)
+    let body = height - top - bottom
+    guard body - abs(shift) >= max(48, body / 3) else { return false }
+    return old.withUnsafeBufferPointer { a in
+        new.withUnsafeBufferPointer { b in
+            edgesAgree(a.baseAddress!, b.baseAddress!, rows: top..<(height - bottom), shift: shift)
+        }
+    }
+}
+
 /// 正反方向共用正文特征和一次 FFT：
 /// - `wantReverse == true` 时（手动模式或回退探测）：零额外 FFT 开销产出双向结果；
 /// - `wantReverse == false` 时（自动模式正常步进）：仅在正向命中后按需补算反向用于周期内容消歧；
@@ -732,13 +818,15 @@ func displacement(_ old: [UInt8], _ new: [UInt8], height: Int, topInset: Int = 0
 }
 
 /// 辅助计算给定整帧位移 d 时的全重叠区 90 分位误差（供 repeatedTailLength 做整帧防误剥校验）。
-private func fullOverlapScore(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, shift d: Int) -> Double {
-    guard d >= 0, d < height - 8 else { return .infinity }
+/// 避开已知顶/底固定栏，避免底部输入框拉高原始位移误差而诱发误剥。
+private func fullOverlapScore(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, shift d: Int, topInset: Int = 0, bottomInset: Int = 0) -> Double {
+    let minRow = max(4, topInset)
+    let limit = height - d - max(4, bottomInset)
+    guard d >= 0, limit > minRow + 8 else { return .infinity }
     var errors: [Double] = []
     errors.reserveCapacity(96)
-    let rowStep = max(1, (height - d) / 90)
-    var row = 4
-    let limit = height - d - 4
+    let rowStep = max(1, (limit - minRow) / 90)
+    var row = minRow
     while row < limit {
         if rowDetailPtr(new, row) > 12 {
             errors.append(rowErrorPtr(old, row + d, new, row))
@@ -754,12 +842,14 @@ private func fullOverlapScore(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
 }
 
 /// 位移匹配在近似周期内容（信息流卡片）上可能多走一个周期：d' = d_true + C。
-/// 此时待追加条带（当前帧底部 shift 行）的开头 δ = C 行与参考帧（锚点）末尾 δ 行
-/// 是同一段文档内容。返回重复段长度 δ（条带前 δ 行是参考帧末尾 δ 行的复制），
-/// 调用方据此把 d 修正为 d - δ；0 表示条带确属新内容，不应剥离。
-func repeatedTailLength(_ data: [UInt8], _ reference: [UInt8], height: Int, shift: Int) -> Int {
+/// 此时待追加正文条带（位于底部固定栏之上、长度 shift 行）的开头 δ = C 行与参考帧对应正文末尾 δ 行
+/// 是同一段文档内容。返回重复段长度 δ；0 表示条带确属新内容，不应剥离。
+func repeatedTailLength(_ data: [UInt8], _ reference: [UInt8], height: Int, shift: Int, topInset: Int = 0, bottomInset: Int = 0) -> Int {
     guard shift >= 12, shift < height, height > 32,
           data.count == reference.count, data.count == height * sampleWidth * 4 else { return 0 }
+    let (effTop, effBottom) = clampedBodyInsets(height: height, topInset: topInset, bottomInset: bottomInset)
+    let bodyEnd = height - effBottom
+    guard shift < bodyEnd - effTop else { return 0 }
     return data.withUnsafeBufferPointer { dataBuf in
         reference.withUnsafeBufferPointer { refBuf in
             let dPtr = dataBuf.baseAddress!
@@ -770,25 +860,25 @@ func repeatedTailLength(_ data: [UInt8], _ reference: [UInt8], height: Int, shif
                 let block = min(delta, 24, shift)
                 // 条带至少一半行要有真实细节；整段空白或分隔带不能当重复证据。
                 var textured = 0
-                for i in 0..<block where rowDetailPtr(dPtr, height - shift + i) > 12 { textured += 1 }
+                for i in 0..<block where rowDetailPtr(dPtr, bodyEnd - shift + i) > 12 { textured += 1 }
                 if textured >= block / 2 {
                     var sum = 0.0
                     var rejected = false
                     for i in 0..<block {
-                        sum += rowErrorPtr(rPtr, height - delta + i, dPtr, height - shift + i)
+                        sum += rowErrorPtr(rPtr, bodyEnd - delta + i, dPtr, bodyEnd - shift + i)
                         if sum > 2.5 * Double(block) { rejected = true; break } // 和单调增，最终均值必然超阈
                     }
                     if !rejected, sum / Double(block) < 2.5 {
                         // 整帧重叠守卫：若真的多走了一个周期 δ，则修正后位移 dNew = shift - delta
-                        // 必须在整帧重叠区高度吻合（误差 < 5 且不差于原 shift）。
-                        // 代码编辑器大面积纯白+竖线上的局部空行/短行误判在此会被 100% 拦下。
+                        // 必须在纯正文重叠区高度吻合（误差 < 5 且不差于原 shift）。
+                        // 避免因空行或竖向分隔线误删正文。
                         let orig = originalScore ?? {
-                            let s = fullOverlapScore(rPtr, dPtr, height: height, shift: shift)
+                            let s = fullOverlapScore(rPtr, dPtr, height: height, shift: shift, topInset: effTop, bottomInset: effBottom)
                             originalScore = s
                             return s
                         }()
                         let dNew = shift - delta
-                        let corrected = fullOverlapScore(rPtr, dPtr, height: height, shift: dNew)
+                        let corrected = fullOverlapScore(rPtr, dPtr, height: height, shift: dNew, topInset: effTop, bottomInset: effBottom)
                         if corrected < 5.0 && corrected <= orig + 0.25 {
                             return delta
                         }
@@ -1041,7 +1131,9 @@ struct StitchAssembler {
     private(set) var bottomInset: Int = 0
     private(set) var totalHeight: Int = 0
     private var firstImage: CGImage?
-    private var sealedHeight = 0
+    private var sealedHeights: [Int] = []
+    private var sealedHeight: Int { sealedHeights.reduce(0, +) }
+    var scrollOffset: Int { sealedHeight + totalHeight - (tailImage?.height ?? 0) }
 
     var isEmpty: Bool { tailImage == nil }
     var partCount: Int { committedParts.count + (tailImage == nil ? 0 : 1) }
@@ -1065,34 +1157,48 @@ struct StitchAssembler {
         return true
     }
 
-    // 接缝可以退到上一个分段内。此时先取回那一段，再一次性修改前缀。
-    func needsPreviousSegment(reversing shift: Int) -> Bool {
-        guard let tail = tailImage else { return false }
-        return sealedHeight > 0 && (totalHeight - shift < tail.height - tail.height / 2 ||
-                                    sealedHeight + totalHeight - shift <= tail.height)
+    // 封存后仍用文档绝对位置。大幅回甩只需解码包含新接缝的分段。
+    func segmentsToReopen(reversing shift: Int) -> Int {
+        guard let tail = tailImage, shift > 0 else { return 0 }
+        if shift >= scrollOffset { return sealedHeights.count }
+        var remaining = totalHeight - shift
+        var count = 0
+        for height in sealedHeights.reversed() {
+            if remaining >= tail.height - tail.height / 2 { break }
+            count += 1
+            remaining += height
+        }
+        return count
     }
 
-    /// 从末尾裁掉 shift 行，以新视口重建尾部。超出起点时保持原始首屏及其匹配基准。
-    mutating func rewind(to image: CGImage, shift: Int, restoring segment: CGImage? = nil) -> Bool {
+    func needsPreviousSegment(reversing shift: Int) -> Bool {
+        segmentsToReopen(reversing: shift) > 0
+    }
+
+    /// 相邻帧回退受视口高度限制。只有已核实的历史锚点才能跨屏定位。
+    mutating func rewind(to image: CGImage, shift: Int, restoring segment: CGImage? = nil,
+                         viaAnchor: Bool = false) -> Bool {
         guard let tail = tailImage, image.width == tail.width, image.height == tail.height,
-              shift > 0, shift < image.height, let firstImage else { return false }
-        guard needsPreviousSegment(reversing: shift) == (segment != nil) else { return false }
-        if let segment, segment.width != image.width || segment.height > sealedHeight { return false }
+              shift > 0, (shift < image.height || viaAnchor), let firstImage else { return false }
+        let count = segmentsToReopen(reversing: shift)
+        if count > 0 {
+            guard let segment, segment.width == image.width,
+                  segment.height == sealedHeights[sealedHeights.count - count] else { return false }
+        } else if segment != nil { return false }
         let height = image.height
-        let newHeight = sealedHeight + totalHeight - shift
-        if newHeight <= height {
-            guard sealedHeight == (segment?.height ?? 0) else { return false }
-            start(with: newHeight == height ? image : firstImage)
+        let target = scrollOffset - shift
+        if target <= 0 {
+            start(with: target == 0 ? image : firstImage)
             return true
         }
-        let remaining = (segment?.height ?? 0) + totalHeight - shift
-        let oldBoundary = (segment?.height ?? 0) + totalHeight - height + tailCommittedY
-        // 只缩短前缀，避免把新帧的固定标题或滚动按钮带入已确认的正文。
-        let origin = remaining - height
-        let boundary = oldBoundary <= origin + height / 2 ? oldBoundary : max(0, origin + height / 3)
-        guard boundary >= 0, boundary - origin < height else { return false }
-        var parts = committedParts
+        let origin = target - sealedHeights.dropLast(count).reduce(0, +)
+        let remaining = origin + height
+        var parts = count > 1 ? [] : committedParts
         if let segment { parts.insert(segment, at: 0) }
+        let oldBoundary = (segment?.height ?? 0) + (count > 1 ? 0 : totalHeight - height + tailCommittedY)
+        // 只缩短前缀，避免把新帧的固定标题或滚动按钮带入已确认的正文。
+        let boundary = oldBoundary <= origin + height / 2 ? oldBoundary : max(0, origin + height / 3)
+        guard boundary >= 0, boundary >= origin, boundary - origin < height else { return false }
         var end = oldBoundary
         while end > boundary {
             guard let last = parts.popLast() else { return false }
@@ -1103,7 +1209,7 @@ struct StitchAssembler {
             }
         }
         committedParts = parts
-        sealedHeight -= segment?.height ?? 0
+        sealedHeights.removeLast(count)
         tailImage = image
         tailCommittedY = boundary - origin
         totalHeight = remaining
@@ -1126,12 +1232,14 @@ struct StitchAssembler {
         // 大步滚动时重叠区较窄，仍优先避开下方四分之一，并给新帧顶部留出空间。
         let reserve = min(image.height / 4, max(0, image.height - start) * 3 / 4)
         let end = image.height - max(bottomInset, reserve)
+        // 以可用正文的 30%～65% 作为接缝复用区。小步滚动只更新尾帧，
+        // 大步滚动回到实际重叠的中部，仍预留约四分之一屏躲开浮钮。
+        let span = max(0, end - topInset)
+        let bandLow = topInset + span * 3 / 10
+        let bandHigh = topInset + span * 65 / 100
         let middle = start + max(0, end - start) / 2
-        // 小步滚动时沿用已有接缝，只移动尾帧起点。画面和高度逐帧生效，
-        // 累积到足够宽的条带或接近新帧顶栏时才切出新片段。
-        let minStrip = min(120, image.height / 5)
-        let keepSeam = tailCommittedY >= start && middle - tailCommittedY < minStrip
-        let oldY = keepSeam ? tailCommittedY : min(image.height, max(tailCommittedY, middle))
+        let keepSeam = tailCommittedY - shift >= bandLow && tailCommittedY <= end
+        let oldY = keepSeam ? tailCommittedY : min(image.height, max(tailCommittedY, bandHigh, middle))
         let newY = oldY - shift
         if oldY > tailCommittedY {
             let stripHeight = oldY - tailCommittedY
@@ -1188,7 +1296,7 @@ struct StitchAssembler {
         guard !sealed.isEmpty else { return nil }
         committedParts = carry
         totalHeight -= splitY
-        sealedHeight += splitY
+        sealedHeights.append(splitY)
         return sealed
     }
 }

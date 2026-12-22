@@ -15,7 +15,7 @@ extension App {
     func stopCapture() {
         unregisterStopHotkeys()
         phase = .stopping
-        if !sessionAutomatic, previous != nil, !discardPending {
+        if !sessionAutomatic, !stitchSession.isEmpty, !discardPending {
             // 冻结手动队列，处理完按下 Esc 前已经到达的回滚帧。
             activeSession?.buffersFrames = false
         } else {
@@ -284,31 +284,66 @@ extension App {
         }
     }
 
-    /// 跨越切缝时只读回相邻一段。解码或裁剪失败时保留原来的分段与匹配基准。
-    private func rewindCapture(to image: CGImage, data: [UInt8], shift: Int) async -> Bool {
+    /// 在后台线程完成采样、双向匹配、周期尾剥离、浮层检测与跨屏锚点恢复，避免阻塞主线程。
+    private func analyzeCaptureFrame(
+        image: CGImage,
+        preSampledData: [UInt8]?,
+        allowAnchorRecovery: Bool
+    ) async -> (data: [UInt8], analysis: StitchSession.FrameAnalysis?) {
+        let reference = stitchSession.previousData
+        let knownTopInset = stitchSession.topInset
+        let knownBottomInset = stitchSession.bottomInset
+        let anchorSnapshot = allowAnchorRecovery ? stitchSession.anchors.snapshot() : []
+        let currentOffset = stitchSession.currentOffset
+        return await Task.detached(priority: .userInitiated) {
+            let data = preSampledData ?? pixels(image)
+            guard let reference else {
+                return (data, nil as StitchSession.FrameAnalysis?)
+            }
+            let analysis = StitchSession.analyze(
+                reference: reference,
+                data: data,
+                height: image.height,
+                wantReverse: true,
+                topInset: knownTopInset,
+                bottomInset: knownBottomInset,
+                anchorSnapshot: anchorSnapshot,
+                currentOffset: currentOffset,
+                allowAnchorRecovery: allowAnchorRecovery
+            )
+            return (data, analysis)
+        }.value
+    }
+
+    /// 读取包含新接缝的一段。若跳过整段，只等待其写盘结束，无需解码。
+    private func applyCaptureFrame(
+        _ analysis: StitchSession.FrameAnalysis, image: CGImage, data: [UInt8], overrideForward: Int?
+    ) async -> StitchSession.StepOutcome {
+        let count = analysis.rollbackDistance.map { stitcher.segmentsToReopen(reversing: $0) } ?? 0
+        guard count <= sealTasks.count else { return .noMatch }
+        var removed: [SealedSegment] = []
+        for task in sealTasks.suffix(count) {
+            guard let segment = await task.value else { return .noMatch }
+            removed.append(segment)
+        }
         var restored: CGImage?
-        var segmentURL: URL?
-        if stitcher.needsPreviousSegment(reversing: shift) {
-            guard let segment = await sealTasks.last?.value else { return false }
+        if let segment = removed.first {
             restored = await Task.detached(priority: .userInitiated) { () -> CGImage? in
                 guard let source = CGImageSourceCreateWithURL(segment.fileURL as CFURL, nil) else { return nil }
                 return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
             }.value
-            guard restored?.height == segment.height else { return false }
-            segmentURL = segment.fileURL
+            guard restored?.height == segment.height else { return .noMatch }
         }
-        guard stitcher.rewind(to: image, shift: shift, restoring: restored),
-              let tail = stitcher.tailImage else { return false }
-        if let restored, let segmentURL {
-            sealTasks.removeLast()
-            sealedTotalHeight -= restored.height
-            try? FileManager.default.removeItem(at: segmentURL)
+        let outcome = stitchSession.apply(analysis, image: image, data: data, allowRollback: true,
+                                          overrideForward: overrideForward, restoring: restored)
+        if case .rolledBack = outcome, count > 0 {
+            sealTasks.removeLast(count)
+            for segment in removed {
+                sealedTotalHeight -= segment.height
+                try? FileManager.default.removeItem(at: segment.fileURL)
+            }
         }
-        totalHeight = stitcher.totalHeight
-        cachedStitchedImage = nil
-        previous = tail === image ? data : pixels(tail)
-        Log.write("rewind r=\(shift) total=\(overallTotalHeight)")
-        return true
+        return outcome
     }
 
     /// 清理所有已封存的临时分段文件与后台写盘任务。
@@ -348,13 +383,12 @@ extension App {
         if sealedCount + 1 >= App.maxSegmentCount {
             return false
         }
-        guard let sealedParts = stitcher.sealSegment() else {
+        guard let sealedParts = stitchSession.sealSegment() else {
             return false
         }
         let sealedH = sealedParts.reduce(0) { $0 + $1.height }
         let sealedW = sealedParts.first?.width ?? width
         sealedTotalHeight += sealedH
-        totalHeight = stitcher.totalHeight
         cachedStitchedImage = nil
 
         let dir: URL
@@ -383,7 +417,7 @@ extension App {
     /// 每次截图只创建一个会话；所有退出路径最终释放采集流并恢复菜单。
     func begin() {
         clearSealedSegments()
-        stitcher.reset(); cachedStitchedImage = nil; previous = nil; totalHeight = 0
+        stitchSession.reset(); cachedStitchedImage = nil
         lastCaptureSaved = false
         discardPending = false
         sessionAutomatic = automatic
@@ -408,20 +442,7 @@ extension App {
                 try Task.checkCancellation()
                 try await Task.sleep(nanoseconds: sessionAutomatic ? 200_000_000 : 30_000_000)
                 var unchanged = 0, failures = 0, unstable = 0
-                var recovery = ScrollRecovery(fraction: scrollFraction)
-                // 首步探测：当用户把步长拉到 >60% 时，先用 60% 试滚一屏测出目标 App 的真实滚轮倍率，
-                // 避免 1.3x–1.6x 滚轮放大或底部固定栏导致第一脚就滚穿重叠区。
-                var lastSentFraction: Double?
-                var calibratedGain = false
-                var measuredGain = 1.0
-                var stableSteps = 0
-                var accelLocked = false
-                // 双向自适应自动滚动节奏：默认 180ms 间隔 + 80ms 滚后等待；偶发回退临时退回 300ms，
-                // 连续稳定 4 步自动恢复高速并温和回升步长；仅在实测滚轮加速过冲时锁定 300ms。
-                var minAutoScrollInterval: TimeInterval = 0.18
-                var postScrollWaitNs: UInt64 = 80_000_000
-                var seqBeforeScroll: UInt64?
-                var lastScrollTime: Date?
+                var pacer = AutoScrollPacer(scrollFraction: scrollFraction)
                 var isPaused = false
                 let started = Date()
                 while !Task.isCancelled && (capturing || (stopping && !sessionAutomatic)) {
@@ -445,7 +466,7 @@ extension App {
                     var sampledData: [UInt8]?
                     let sampledImage: CGImage?
                     if sessionAutomatic {
-                        let hit = try await session.stableSnapshot(after: seqBeforeScroll)
+                        let hit = try await session.stableSnapshot(after: pacer.seqBeforeScroll)
                         guard sessionAutomatic else { continue }
                         sampledImage = hit?.image; sampledData = hit?.data
                     } else {
@@ -453,7 +474,7 @@ extension App {
                     }
                     guard let image = sampledImage else {
                         if stopping { break }
-                        if previous == nil && Date().timeIntervalSince(started) > 12 {
+                        if stitchSession.isEmpty && Date().timeIntervalSince(started) > 12 {
                             stopReason = "采集已启动但未收到画面，已停止"; finish(); break
                         }
                         if sessionAutomatic {
@@ -472,276 +493,134 @@ extension App {
                             }
                             setStatus("等待滚动动画结束 · Esc 停止")
                         }
-                        try await Task.sleep(nanoseconds: sessionAutomatic ? 200_000_000 : 20_000_000)
+                        try await Task.sleep(nanoseconds: sessionAutomatic ? 200_000_000 : 10_000_000)
                         continue
                     }
                     unstable = 0
                     try Task.checkCancellation()
-                    let reference = previous
-                    // 自动模式也检查反向位移，作为滚轮监听未收到事件时的兜底。
-                    // 位移匹配、周期尾剥离与顶/底部浮层检测全部在后台线程一次性完成，避免阻塞主线程。
-                    let knownTopInset = stitcher.topInset
-                    let knownBottomInset = stitcher.bottomInset
-                    let (data, matched, reverse, peeledShift, peelSteps, detectedOverlay, detectedTopOverlay) = await Task.detached(priority: .userInitiated) {
-                        let data = sampledData ?? pixels(image)
-                        guard let reference else {
-                            return (data, nil as Int?, nil as Int?, nil as Int?, [(Int, Int)](), 0, 0)
-                        }
-                        let pair = displacementPair(reference, data, height: image.height, wantReverse: true, topInset: knownTopInset, bottomInset: knownBottomInset)
-                        var effective = pair.forward
-                        var steps: [(Int, Int)] = []
-                        let hasReverseConflict = (pair.reverse ?? 0) > 0
-                        // 分散的唯一行已确认精确距离时，不能再按末尾的局部周期削短它。
-                        if !pair.confirmedByRows, !hasReverseConflict, let m = effective, m >= 12 {
-                            var d = m, peels = 0
-                            while peels < 3 {
-                                let delta = repeatedTailLength(data, reference, height: image.height, shift: d)
-                                if delta == 0 { break }
-                                steps.append((delta, d))
-                                d -= delta
-                                peels += 1
-                                if d < 1 { break }
-                            }
-                            effective = d >= 1 ? d : nil
-                        }
-                        let overlay: Int
-                        let topOverlay: Int
-                        if !hasReverseConflict, let d = effective, d > 0 {
-                            overlay = detectBottomOverlay(reference, data, height: image.height, shift: d)
-                            topOverlay = detectTopOverlay(reference, data, height: image.height, shift: d)
-                        } else {
-                            overlay = 0
-                            topOverlay = 0
-                        }
-                        return (data, pair.forward, pair.reverse, effective, steps, overlay, topOverlay)
-                    }.value
+                    let (data, analysis) = await analyzeCaptureFrame(
+                        image: image, preSampledData: sampledData, allowAnchorRecovery: !sessionAutomatic
+                    )
                     try Task.checkCancellation()
-                    if previous != nil {
-                        // 正反向同时匹配说明内容近似周期重复，追加有重复风险：
-                        // 手动模式暂停并说明；自动模式按匹配失败走既有恢复。
-                        var effective = peeledShift
-                        if let r = reverse, r > 0 {
-                            // 程序为恢复重叠主动发出的反向滚动、触底微回弹仍走自动恢复。
-                            if matched == nil, !sessionAutomatic || (recovery.attempts == 0 && r >= 12) {
-                                if sessionAutomatic { switchToManualDuringCapture() }
-                                guard await rewindCapture(to: image, data: data, shift: r) else {
-                                    updateCaptureBorderWarning("回滚失败 · 已保留原图")
-                                    setStatus("无法回滚到该位置 · 已保留原图")
-                                    continue
-                                }
-                                failures = 0
-                                unchanged = 0
-                                recovery.recovered()
-                                updateCaptureBorderWarning(nil)
-                                updateCaptureProgress()
-                                setStatus(overallTotalHeight == image.height ? "已回到起点 · 下滚继续" : "已回退 · 下滚继续 · Esc 完成")
-                                continue
-                            }
-                            if matched != nil {
-                                if sessionAutomatic {
-                                    // 自动模式先验消歧：已校准倍率且正向精准命中刚发出的预期步长、
-                                    // 同时反向位移大于正向（反向重叠更窄）时，优先采信正向，避免误报周期冲突。
-                                    var resolvedByExpected = false
-                                    if calibratedGain, let sent = lastSentFraction, sent > 0.05 {
-                                        let expected = Int((Double(image.height) * sent * measuredGain).rounded())
-                                        let tol = max(24, expected / 8)
-                                        if abs(matched! - expected) <= tol && r > matched! {
-                                            resolvedByExpected = true
-                                            effective = matched!
-                                            Log.write("resolved periodic conflict via expected shift: forward=\(matched!) expected=\(expected) reverse=\(r)")
-                                        }
-                                    }
-                                    if !resolvedByExpected {
-                                        Log.write("ambiguous periodic content: forward=\(matched!) reverse=\(r); treating as failure")
-                                        effective = nil
-                                    }
-                                } else {
-                                    failures = 0
-                                    updateCaptureBorderWarning("近似周期重复 · 已暂停防重")
-                                    setStatus("内容近似周期重复，已暂停防重 · 请继续滚动")
-                                    continue
-                                }
-                            }
+                    let wasRecovering = pacer.recovery.attempts > 0
+                    let outcome: StitchSession.StepOutcome
+                    if let analysis {
+                        for (delta, before) in analysis.peelSteps {
+                            Log.write("peeled repeated period \(delta): shift \(before) -> \(before - delta)")
                         }
-                        for (delta, beforeD) in peelSteps {
-                            Log.write("peeled repeated period \(delta): shift \(beforeD) -> \(beforeD - delta) at height=\(totalHeight)")
+                        var overrideForward: Int?
+                        if sessionAutomatic, let f = analysis.forward, let r = analysis.reverse, f > 0, r > 0,
+                           pacer.canResolvePeriodicForward(matched: f, reverse: r, viewportHeight: image.height) != nil {
+                            overrideForward = f
                         }
-                        guard let d = effective else {
-                            failures += 1
-                            // 手动模式 1ms 一帧，失败会连续刷屏；节流防止 1MB 日志被截断。
-                            if failures <= 3 || failures % 20 == 0 {
-                                Log.write("match failed #\(failures) height=\(totalHeight)")
+                        let planned = overrideForward ?? ((analysis.reverse ?? 0) == 0 ? analysis.peeledShift : nil)
+                        if let shift = planned, shift > 0, !trySealSegmentIfNeeded(nextShift: shift, width: image.width) {
+                            stopReason = "已达最大分段上限（\(App.maxSegmentCount) 段）自动结束"
+                            finish(); break
+                        }
+                        if sessionAutomatic, let r = analysis.rollbackDistance, r < 12 {
+                            // 自动触底微回弹不裁图。用户主动上滚时监听器已切换至手动。
+                            unchanged += 1
+                            if unchanged >= (stitcher.partCount > 1 ? 5 : 6) {
+                                stopReason = "已滚到底部，自动结束"
+                                finish(); break
                             }
-                            setStatus("等待画面稳定 · Esc 完成")
-                            // 自动模式下若检测到画面已落在 previous 上方（例如撞底误回退或回退过头），
-                            // 绝不继续向上越退越远，而是向前补滚回到 previous 对齐位置；
-                            // 但极小反向位移（< 12px）通常是触底微回弹或底部局部动效，应按静止走探底收官，避免耗尽配额强行转手动。
-                            if sessionAutomatic, matched == nil, let r = reverse, r > 0 {
-                                if r < 12 {
-                                    failures = 0
-                                    unchanged += 1
-                                    let bottomLimit = stitcher.partCount > 1 ? 5 : 6
-                                    Log.write("ignored micro reverse r=\(r) at height=\(totalHeight) (unchanged=\(unchanged)/\(bottomLimit))")
-                                    if unchanged >= bottomLimit {
-                                        stopReason = stitcher.partCount > 1 ? "已滚到底部，自动结束" : "区域未发生滚动，请确认选中的是可滚动内容"
-                                        finish(); break
-                                    }
-                                    try await Task.sleep(nanoseconds: 220_000_000)
-                                    continue
-                                }
-                                if recovery.backtrackFraction() != nil {
-                                    stableSteps = 0
-                                    minAutoScrollInterval = 0.30
-                                    postScrollWaitNs = 160_000_000
-                                    let forwardStep = min(0.45, max(0.05, Double(r) / Double(image.height)))
-                                    Log.write(String(format: "auto reverse detected r=%d height=%d; realigning forward fraction=%.2f", r, totalHeight, forwardStep))
-                                    updateCaptureBorderWarning("正在重新对齐…")
-                                    setStatus("正在重新对齐 · Esc 完成")
-                                    scrollDown(fraction: forwardStep)
-                                    failures = 0
-                                    try await Task.sleep(nanoseconds: 500_000_000)
-                                    continue
-                                }
-                            }
-                            if sessionAutomatic && failures >= 2, let fraction = recovery.backtrackFraction() {
-                                // 偶发回退临时退回保守节奏，连续稳定后自动恢复。
-                                stableSteps = 0
-                                minAutoScrollInterval = 0.30
-                                postScrollWaitNs = 160_000_000
-                                updateCaptureBorderWarning("自动回退重试中…")
-                                setStatus("自动回退重试 · Esc 完成")
-                                // 第 2/3 次回退适度加大步幅，防止高倍率 App 滚穿 >110% 时 14% 小步拉不回重叠区。
-                                let backStep = recovery.attempts == 1 ? fraction : min(0.35, fraction * 2.0)
-                                scrollDown(fraction: -backStep)
-                                failures = 0
-                                try await Task.sleep(nanoseconds: 600_000_000)
-                            } else {
-                                if sessionAutomatic && recovery.attempts >= 3 {
-                                    sessionAutomatic = false
-                                    session.buffersFrames = true
-                                    updateHUDModeAppearance(paused: false)
-                                    updateCaptureBorderWarning("已转手动 · 向上稍退恢复重叠")
-                                    buildStatusMenu()
-                                    Log.write("match failed after 3 backtracks; switched to manual for this session")
-                                    setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 完成")
-                                } else if !sessionAutomatic && failures >= 4 {
-                                    updateCaptureBorderWarning("重叠不足 · 请回到上次位置")
-                                    setStatus("画面重叠不足 · 请回到预览末尾再继续")
-                                }
-                                let retryWaitNs: UInt64 = sessionAutomatic ? (failures == 1 ? 180_000_000 : 400_000_000) : 1_000_000
-                                try await Task.sleep(nanoseconds: retryWaitNs)
+                            try await Task.sleep(nanoseconds: 220_000_000)
+                            continue
+                        }
+                        if sessionAutomatic, analysis.rollbackDistance != nil, !wasRecovering {
+                            switchToManualDuringCapture()
+                        }
+                        outcome = await applyCaptureFrame(analysis, image: image, data: data,
+                                                          overrideForward: overrideForward)
+                    } else {
+                        stitchSession.start(with: image, data: data)
+                        outcome = .started
+                    }
+
+                    switch outcome {
+                    case .started:
+                        Log.write("first frame \(image.width)x\(image.height)")
+                    case .appended(let d, let top, let bottom):
+                        Log.write("append d=\(d) top=\(top) overlay=\(bottom) total=\(overallTotalHeight)")
+                        if sessionAutomatic {
+                            pacer.calibrateAfterForwardStep(
+                                shift: d, viewportHeight: image.height,
+                                topInset: stitcher.topInset, bottomInset: stitcher.bottomInset,
+                                topOverlay: top, bottomOverlay: bottom,
+                                userFraction: scrollFraction, wasRecovering: wasRecovering
+                            )
+                        }
+                        unchanged = 0
+                    case .rolledBack(let applied, _, let viaAnchor):
+                        Log.write("rewind r=\(applied) viaAnchor=\(viaAnchor) total=\(overallTotalHeight)")
+                        unchanged = 0
+                        if sessionAutomatic { pacer.slowDownForRecovery() }
+                    case .aboveStart:
+                        failures = 0
+                        updateCaptureBorderWarning(nil)
+                        setStatus("已回到起点 · 下滚继续 · Esc 完成")
+                        if sessionAutomatic { switchToManualDuringCapture() }
+                        continue
+                    case .refreshedTail:
+                        cachedStitchedImage = nil
+                        unchanged = wasRecovering ? 0 : unchanged + 1
+                        if sessionAutomatic && unchanged >= (stitcher.partCount > 1 ? 5 : 6) {
+                            stopReason = stitcher.partCount > 1 ? "已滚到底部，自动结束" : "区域未发生滚动，请确认选中的是可滚动内容"
+                            finish(); break
+                        }
+                    case .periodicConflict, .noMatch:
+                        failures += 1
+                        if failures <= 3 || failures % 20 == 0 {
+                            Log.write("match failed #\(failures) height=\(totalHeight) reason=\(outcome)")
+                        }
+                        if !sessionAutomatic {
+                            if case .periodicConflict = outcome {
+                                updateCaptureBorderWarning("近似周期重复 · 已暂停防重")
+                                setStatus("内容近似周期重复，已暂停防重 · 请继续滚动")
+                            } else if failures >= 4 {
+                                updateCaptureBorderWarning("重叠不足 · 请回到上次位置")
+                                setStatus("画面重叠不足 · 请回到预览末尾再继续")
                             }
                             continue
                         }
-                        failures = 0
-                        updateCaptureBorderWarning(nil)
-                        let wasRecovering = recovery.attempts > 0
-                        recovery.recovered()
-                        if d > 0 {
-                            unchanged = 0
-                            if !trySealSegmentIfNeeded(nextShift: d, width: image.width) {
-                                // 已达最大分段上限（10 段），直接收官进预览。
-                                stopReason = "已达最大分段上限（\(App.maxSegmentCount) 段）自动结束"
-                                Log.write("max segment cap at segments=\(activeSegmentCount) height=\(overallTotalHeight) + \(d)")
-                                finish(); break
-                            }
-                            let overlay = detectedOverlay
-                            let topOverlay = detectedTopOverlay
-                            // 双向自适应滚轮校准：仅用干净正向步测倍率，过冲则收紧并锁 300ms，连续稳定则恢复高速并温和回升步长。
-                            if sessionAutomatic, let sent = lastSentFraction, sent > 0.05 {
-                                if wasRecovering {
-                                    stableSteps = 0
-                                } else {
-                                    let actualRatio = Double(d) / Double(image.height)
-                                    let effectiveTop = max(stitcher.topInset, topOverlay)
-                                    let effectiveBottom = max(stitcher.bottomInset, max(overlay, min(image.height / 4, 160)))
-                                    let usableRatio = Double(max(120, image.height - effectiveTop - effectiveBottom)) / Double(image.height)
-                                    let safeCeiling = min(0.75, max(0.35, usableRatio - 0.12))
-                                    if !calibratedGain {
-                                        calibratedGain = true
-                                        measuredGain = max(0.5, actualRatio / sent)
-                                        let desired = min(scrollFraction, safeCeiling * 0.88)
-                                        let adjusted = min(scrollFraction, max(0.20, desired / measuredGain))
-                                        recovery.fraction = adjusted
-                                        Log.write(String(format: "calibrated scroll gain=%.2f actual=%.2f -> fraction=%.2f", measuredGain, actualRatio, adjusted))
-                                    } else if actualRatio > safeCeiling {
-                                        // 实测位移超出安全上限，说明触发了滚轮加速，锁定 300ms 间隔并收紧步长。
-                                        stableSteps = 0
-                                        accelLocked = true
-                                        minAutoScrollInterval = 0.30
-                                        postScrollWaitNs = 140_000_000
-                                        measuredGain = max(measuredGain, actualRatio / sent)
-                                        let tighten = max(0.20, recovery.fraction * (safeCeiling * 0.88 / actualRatio))
-                                        recovery.fraction = tighten
-                                        Log.write(String(format: "tightened scroll actual=%.2f > safe=%.2f -> fraction=%.2f (locked 300ms)", actualRatio, safeCeiling, tighten))
-                                    } else {
-                                        stableSteps += 1
-                                        let restoreThreshold = accelLocked ? 4 : 2
-                                        if stableSteps >= restoreThreshold {
-                                            if !accelLocked && minAutoScrollInterval > 0.18 {
-                                                minAutoScrollInterval = 0.18
-                                                postScrollWaitNs = 80_000_000
-                                                Log.write("auto pace restored: interval=0.18s wait=80ms")
-                                            }
-                                            let targetFrac = min(scrollFraction, max(0.20, (safeCeiling * 0.85) / measuredGain))
-                                            let rampFactor = accelLocked ? 1.18 : 1.25
-                                            if actualRatio < safeCeiling * 0.72 && recovery.fraction + 0.02 < targetFrac {
-                                                let nextFrac = min(targetFrac, recovery.fraction * rampFactor)
-                                                recovery.fraction = nextFrac
-                                                Log.write(String(format: "ramped scroll fraction -> %.2f (actual=%.2f safe=%.2f)", nextFrac, actualRatio, safeCeiling))
-                                            }
-                                            stableSteps = 0
-                                        }
-                                    }
-                                }
-                            }
-                            guard stitcher.append(image, shift: d, detectedBottomInset: overlay, detectedTopInset: topOverlay) else {
-                                setStatus("拼接等待 · Esc 保存")
-                                continue
-                            }
-                            totalHeight = stitcher.totalHeight; cachedStitchedImage = nil; self.previous = data
-                            Log.write("append d=\(d) top=\(topOverlay) overlay=\(overlay) total=\(totalHeight)")
+                        if failures >= 2, let fraction = pacer.recovery.backtrackFraction() {
+                            pacer.slowDownForRecovery()
+                            updateCaptureBorderWarning("自动回退重试中…")
+                            setStatus("自动回退重试 · Esc 完成")
+                            let backStep = pacer.recovery.attempts == 1 ? fraction : min(0.35, fraction * 2)
+                            scrollDown(fraction: -backStep)
+                            failures = 0
+                            try await Task.sleep(nanoseconds: 600_000_000)
+                        } else if pacer.recovery.attempts >= 3 {
+                            switchToManualDuringCapture()
+                            updateCaptureBorderWarning("已转手动 · 向上稍退恢复重叠")
+                            setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 完成")
                         } else {
-                            if stitcher.tailImage !== image, stitcher.refreshTail(image) {
-                                cachedStitchedImage = nil
-                            }
-                            unchanged = wasRecovering ? 0 : unchanged + 1
-                            let bottomLimit = stitcher.partCount > 1 ? 5 : 6
-                            if sessionAutomatic && unchanged >= bottomLimit {
-                                stopReason = stitcher.partCount > 1 ? "已滚到底部，自动结束" : "区域未发生滚动，请确认选中的是可滚动内容"
-                                finish(); break
-                            }
+                            setStatus("等待画面稳定 · Esc 完成")
+                            try await Task.sleep(nanoseconds: 180_000_000)
                         }
-                    } else {
-                        stitcher.start(with: image); totalHeight = stitcher.totalHeight; cachedStitchedImage = nil; previous = data
-                        Log.write("first frame \(image.width)x\(image.height)")
+                        continue
                     }
+
+                    failures = 0
+                    updateCaptureBorderWarning(nil)
+                    pacer.recovery.recovered()
+                    cachedStitchedImage = nil
                     updateCaptureProgress()
                     setStatus(sessionAutomatic ? "自动滚动中 · 上滚转手动 · Esc 完成" : "下滚继续 · 上滚缩短 · Esc 完成")
                     guard sessionAutomatic else { continue }
-                    // 等待期间可能收到用户上滚，发送前再检查一次。
-                    if let last = lastScrollTime {
-                        let elapsed = Date().timeIntervalSince(last)
-                        if elapsed < minAutoScrollInterval {
-                            try await Task.sleep(nanoseconds: UInt64((minAutoScrollInterval - elapsed) * 1_000_000_000))
-                        }
+                    if let last = pacer.lastScrollTime {
+                        let delay = pacer.minInterval - Date().timeIntervalSince(last)
+                        if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
                     }
                     guard sessionAutomatic else { continue }
-                    seqBeforeScroll = session.currentFrameSequence()
-                    lastScrollTime = Date()
-                    // 首步用 ≤45% 试探，避免高倍率 App 第一脚就滚穿触发 2 秒回退；校准后立刻放大到安全上限。
-                    let stepToSend = (!calibratedGain && recovery.fraction > 0.45) ? 0.45 : recovery.fraction
-                    lastSentFraction = stepToSend
-                    scrollDown(fraction: stepToSend)
-                    // 探底采用阶梯退避（180→280→400→500ms），既能接住网页懒加载，又把到底收尾从 ~5.6s 缩至 ~2.1s。
-                    let autoDelayNs: UInt64
-                    if unchanged > 0 {
-                        let ladder: [UInt64] = [180_000_000, 280_000_000, 400_000_000, 500_000_000]
-                        autoDelayNs = ladder[min(unchanged - 1, ladder.count - 1)]
-                    } else {
-                        autoDelayNs = postScrollWaitNs
-                    }
-                    try await Task.sleep(nanoseconds: autoDelayNs)
+                    pacer.seqBeforeScroll = session.currentFrameSequence()
+                    pacer.lastScrollTime = Date()
+                    let step = pacer.nextStepFraction()
+                    pacer.lastSentFraction = step
+                    scrollDown(fraction: step)
+                    try await Task.sleep(nanoseconds: pacer.postScrollDelayNs(unchanged: unchanged))
                 }
             } catch is CancellationError {
                 // Always release the capture session, including cancellation during startup.

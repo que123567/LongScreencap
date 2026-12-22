@@ -6,5 +6,5 @@ test_dir=$(mktemp -d /tmp/long-screenshot-tests.XXXXXX)
 trap 'rm -rf "$test_dir"' EXIT
 cp Tests/StitchTests.swift "$test_dir/main.swift"
 # 保留断言，避免优化模式关闭 assert 后出现假通过。
-swiftc -Onone -module-cache-path /tmp/long-screenshot-module-cache Sources/ImageStitcher.swift Sources/CaptureSession.swift "$test_dir/main.swift" -o "$test_dir/check"
+swiftc -Onone -D STITCH_TESTS -module-cache-path /tmp/long-screenshot-module-cache Sources/ImageStitcher.swift Sources/StitchSession.swift Sources/CaptureSession.swift Sources/AutoScrollPacer.swift Sources/Log.swift "$test_dir/main.swift" -o "$test_dir/check"
 "$test_dir/check" "$@"
