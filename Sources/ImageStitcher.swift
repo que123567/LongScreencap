@@ -691,25 +691,59 @@ private func edgesAgree(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>
     guard end > start else { return false }
     var edges = 0, matches = 0, supported = 0
     var first = end, last = start
+    // 按行记录 (rowEdges, rowMatches)，用于全局比例被局部浮层/吸顶条/hover 图标拉低时做严格的行级截尾复核。
+    var rowStats: [(edges: Int, matches: Int)] = []
+    rowStats.reserveCapacity(end - start)
+    var strongSupported = 0
+    var strongFirst = end, strongLast = start
     for y in start..<end {
         let a = old + (y + shift) * stride
         let b = new + y * stride
-        let before = matches
+        var rowEdges = 0
+        var rowMatches = 0
         for x in 4..<(sampleWidth - 4) {
             let u = verticalEdge(a, x)
             let v = verticalEdge(b, x)
             let contrast = max(abs(u), abs(v))
             if contrast < 16 { continue }
-            edges += 1
-            if abs(u - v) <= max(8, contrast / 3) { matches += 1 }
+            rowEdges += 1
+            if abs(u - v) <= max(8, contrast / 3) { rowMatches += 1 }
         }
-        if matches > before {
-            supported += 1
-            first = min(y, first)
-            last = y
+        if rowEdges > 0 {
+            edges += rowEdges
+            matches += rowMatches
+            rowStats.append((rowEdges, rowMatches))
+            if rowMatches > 0 {
+                supported += 1
+                first = min(y, first)
+                last = y
+            }
+            if rowMatches * 4 >= rowEdges * 3 {
+                strongSupported += 1
+                strongFirst = min(y, strongFirst)
+                strongLast = y
+            }
         }
     }
-    return supported >= 8 && last - first >= (end - start) / 6 && matches * 3 >= edges * 2
+    if supported >= 8 && last - first >= (end - start) / 6 && matches * 3 >= edges * 2 {
+        return true
+    }
+    // 局部动态元素（悬浮 ↓ 按钮、临时吸顶栏、hover 操作图标）会同时在两帧各贡献一次未匹配边缘，
+    // 稀疏正文下容易把全局 matches/edges 拖到 2/3 以下。仅当 ≥60% 有效行各自达到 ≥75% 匹配、
+    // 覆盖 ≥1/4 重叠跨度，且丢弃最差 25% 有效行后其余 75% 达到 ≥80% 边缘一致时才放行，
+    // 不相关帧和错位帧仍会被严格拦截。
+    let activeCount = rowStats.count
+    guard activeCount >= 16,
+          strongSupported >= max(10, activeCount * 3 / 5),
+          strongLast - strongFirst >= (end - start) / 4 else { return false }
+    rowStats.sort { ($0.edges - $0.matches) < ($1.edges - $1.matches) }
+    let keepCount = activeCount - activeCount / 4
+    var keptEdges = 0, keptMatches = 0
+    for i in 0..<keepCount {
+        keptEdges += rowStats[i].edges
+        keptMatches += rowStats[i].matches
+    }
+    return keptEdges >= 24 && keptMatches * 5 >= keptEdges * 4
 }
 
 /// 历史锚点必须有大面积可复核的重叠，静止判定本身不能证明是同一页。
@@ -1129,6 +1163,7 @@ struct StitchAssembler {
     private(set) var tailCommittedY: Int = 0
     private(set) var topInset: Int = 0
     private(set) var bottomInset: Int = 0
+    private var recentTopDetections: [Int] = []
     private(set) var totalHeight: Int = 0
     private var firstImage: CGImage?
     private var sealedHeights: [Int] = []
@@ -1223,20 +1258,27 @@ struct StitchAssembler {
         if detectedBottomInset > 0 {
             bottomInset = max(bottomInset, min(detectedBottomInset, min(image.height / 3, 440)))
         }
-        if detectedTopInset > 0 {
-            topInset = max(topInset, min(detectedTopInset, min(image.height / 5, 240)))
+        let clampedTop = detectedTopInset > 0 ? min(detectedTopInset, min(image.height / 5, 240)) : 0
+        // 顶部栏采用近 4 步次大值确认与自然回落：单次短暂吸顶/误检仅保护当前帧接缝，
+        // 不会永久锁死 topInset 压缩后续整场匹配的有效重叠带；真正持久的顶部栏第 2 步起立即生效。
+        let frameTopInset = max(topInset, clampedTop)
+        recentTopDetections.append(clampedTop)
+        if recentTopDetections.count > 4 { recentTopDetections.removeFirst() }
+        if recentTopDetections.count >= 2 {
+            let sortedTop = recentTopDetections.sorted(by: >)
+            topInset = sortedTop[1]
         }
         // 96 列采样可能只命中白底圆钮的一小段，甚至只看到输入框。
         // 在可用重叠正文中部交接，给两侧都留出余量，不沿检测到的按钮边缘下刀。
-        let start = shift + topInset
+        let start = shift + frameTopInset
         // 大步滚动时重叠区较窄，仍优先避开下方四分之一，并给新帧顶部留出空间。
         let reserve = min(image.height / 4, max(0, image.height - start) * 3 / 4)
         let end = image.height - max(bottomInset, reserve)
         // 以可用正文的 30%～65% 作为接缝复用区。小步滚动只更新尾帧，
         // 大步滚动回到实际重叠的中部，仍预留约四分之一屏躲开浮钮。
-        let span = max(0, end - topInset)
-        let bandLow = topInset + span * 3 / 10
-        let bandHigh = topInset + span * 65 / 100
+        let span = max(0, end - frameTopInset)
+        let bandLow = frameTopInset + span * 3 / 10
+        let bandHigh = frameTopInset + span * 65 / 100
         let middle = start + max(0, end - start) / 2
         let keepSeam = tailCommittedY - shift >= bandLow && tailCommittedY <= end
         let oldY = keepSeam ? tailCommittedY : min(image.height, max(tailCommittedY, bandHigh, middle))
