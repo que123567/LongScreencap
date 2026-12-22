@@ -2115,3 +2115,153 @@ do {
     assert(extractRGB(gentleSim.stitched) == expectedBodyRGB(finalOffset: gentleSim.finalOffset))
     print("PASS: integrated gentle preset (25%) stays at initial pace with pixel-exact output")
 }
+
+// Codex 实录回归测试（对应 2026-12-22 17:01/17:10 日志）：
+// 1. 稀疏对话页在半屏位移（> bodyH/4）时，重叠区内新出现临时吸顶条 + 居中 hover 操作条，
+//    行级截尾 edgesAgree 仍精准命中真实位移，同时不相关帧仍被严格拒绝；
+// 2. StitchAssembler 的 topInset 不再被单步瞬时高值永久锁死，持续顶部栏第 2 步起生效并在消失后回落；
+// 3. AutoScrollPacer.nextBacktrackStep() 三次回退累计 > 1.0× 步长，且 slowDownForRecovery 逐级收紧 maxTier；
+// 4. 自动回退期间启用锚点恢复时，即便上一帧局部失效也能跨回历史锚点无缝续接。
+do {
+    // 1) edgesAgree 行级截尾抗局部浮层/吸顶条干扰
+    let h = 1880
+    let bottomInset = 220
+    let bodyH = h - bottomInset
+    let shift = 940 // 50% 视口，远超 bodyH/4（~415px），必经 edgesAgree 复核
+    let blankRow = [UInt8](repeating: 250, count: sampleWidth * 4)
+
+    func chatTextRow(_ seed: Int) -> [UInt8] {
+        var row = [UInt8](repeating: 250, count: sampleWidth * 4)
+        let block = UInt64(seed / 5 + 1) &* 6364136223846793005
+        let startCol = 14 + Int((block >> 12) % 20)
+        let spanCols = 18 + Int((block >> 24) % 44)
+        let endCol = min(sampleWidth - 8, startCol + spanCols)
+        for x in startCol..<endCol {
+            var hash = UInt64(seed + 7) &* 6364136223846793005 &+ UInt64(x + 3) &* 1442695040888963407
+            hash ^= hash >> 21
+            if (hash & 3) != 0 {
+                row[x * 4] = UInt8(35 + (hash & 55))
+                row[x * 4 + 1] = UInt8(45 + ((hash >> 8) & 55))
+                row[x * 4 + 2] = UInt8(55 + ((hash >> 16) & 55))
+            }
+            row[x * 4 + 3] = 255
+        }
+        return row
+    }
+
+    // 稀疏留白 + 文本行（模拟 Codex 对话气泡与留白）
+    let docRows: [[UInt8]] = (0..<(h + shift + 3000)).map { y in
+        ((y / 28) % 2 == 0) ? chatTextRow(y) : blankRow
+    }
+    let barRow = chatTextRow(99001)
+    let stickyRow = chatTextRow(99002)
+    let hoverRow = chatTextRow(99003)
+
+    func codexFrame(_ offset: Int, stickyTop: Int = 0, midHoverRange: Range<Int>? = nil) -> [UInt8] {
+        var out = [UInt8]()
+        out.reserveCapacity(h * sampleWidth * 4)
+        for y in 0..<h {
+            if y >= bodyH {
+                out.append(contentsOf: barRow)
+            } else if y < stickyTop {
+                out.append(contentsOf: stickyRow)
+            } else if let midHoverRange, midHoverRange.contains(y) {
+                out.append(contentsOf: hoverRow)
+            } else {
+                out.append(contentsOf: docRows[offset + y])
+            }
+        }
+        return out
+    }
+
+    // 重叠区有效高 = 1880 - 220 - 940 = 720px；注入 58px 临时吸顶条 + 居中 36px hover 操作栏（双边边缘计入约占总边缘 25–35%）
+    let f0 = codexFrame(0)
+    let f1 = codexFrame(shift, stickyTop: 58, midHoverRange: 340..<376)
+    let hit = displacementPair(f0, f1, height: h, wantReverse: true, topInset: 0, bottomInset: bottomInset)
+    assert(hit.forward == shift && hit.reverse == nil,
+           "Codex sticky header + mid hover icons must still match shift=\(shift), got \(String(describing: hit))")
+
+    let far = codexFrame(2800, stickyTop: 58, midHoverRange: 340..<376)
+    let miss = displacementPair(f0, far, height: h, wantReverse: true, topInset: 0, bottomInset: bottomInset)
+    assert(miss.forward == nil && miss.reverse == nil,
+           "Unrelated sparse Codex frames must still be rejected, got \(String(describing: miss))")
+    print("PASS: Codex sparse chat with sudden sticky header + mid hover bar matches half-screen shift and rejects unrelated frames")
+
+    // 2) topInset 瞬时尖峰不锁死，持续吸顶栏生效并在消失后自然回落
+    var topAsm = StitchAssembler()
+    topAsm.start(with: document(0, height: 600))
+    assert(topAsm.append(document(200, height: 600), shift: 200, detectedBottomInset: 100, detectedTopInset: 0))
+    assert(topAsm.append(document(400, height: 600), shift: 200, detectedBottomInset: 100, detectedTopInset: 103))
+    assert(topAsm.topInset == 0, "Single transient 103px top spike must not latch topInset, got \(topAsm.topInset)")
+    assert(topAsm.append(document(600, height: 600), shift: 200, detectedBottomInset: 100, detectedTopInset: 0))
+    assert(topAsm.topInset == 0)
+
+    assert(topAsm.append(document(800, height: 600), shift: 200, detectedBottomInset: 100, detectedTopInset: 59))
+    assert(topAsm.append(document(1000, height: 600), shift: 200, detectedBottomInset: 100, detectedTopInset: 59))
+    assert(topAsm.topInset == 59, "Persistent 59px sticky header must confirm on 2nd consecutive step, got \(topAsm.topInset)")
+    assert(topAsm.append(document(1200, height: 600), shift: 200, detectedBottomInset: 100, detectedTopInset: 0))
+    assert(topAsm.append(document(1400, height: 600), shift: 200, detectedBottomInset: 100, detectedTopInset: 0))
+    assert(topAsm.append(document(1600, height: 600), shift: 200, detectedBottomInset: 100, detectedTopInset: 0))
+    assert(topAsm.topInset == 0, "Cleared sticky header must decay topInset back to 0, got \(topAsm.topInset)")
+    print("PASS: topInset ignores transient spikes, confirms persistent headers, and decays cleanly")
+
+    // 3) AutoScrollPacer 三次回退累计 > 1.0× 步长 + slowDownForRecovery 逐级收紧 maxTier
+    var pStd = AutoScrollPacer(scrollFraction: 0.50)
+    pStd.lastSentFraction = 0.50
+    pStd.tier = .fast2
+    let b1 = pStd.nextBacktrackStep()!
+    pStd.slowDownForRecovery(capMaxTier: pStd.recovery.attempts == 1)
+    assert(pStd.maxTier == .fast1 && pStd.tier == .initial)
+    let b2 = pStd.nextBacktrackStep()!
+    pStd.slowDownForRecovery(capMaxTier: pStd.recovery.attempts == 1)
+    assert(pStd.maxTier == .fast1, "Repeated backtracks within one failure episode must not double-drop maxTier")
+    let b3 = pStd.nextBacktrackStep()!
+    assert(pStd.nextBacktrackStep() == nil, "Must stop after 3 backtrack attempts")
+    assert(b1 + b2 + b3 > 0.50 * 1.15, "Three backtracks must exceed 1 full step (0.50), got \(b1 + b2 + b3)")
+
+    // 恢复后再发第二次失配，应进一步封顶回 initial
+    pStd.recovery.recovered()
+    pStd.tier = .fast1
+    assert(pStd.nextBacktrackStep() != nil)
+    pStd.slowDownForRecovery(capMaxTier: pStd.recovery.attempts == 1)
+    assert(pStd.maxTier == .initial, "Second recovery episode must cap maxTier at initial")
+
+    var pFast = AutoScrollPacer(scrollFraction: 0.85)
+    pFast.lastSentFraction = 0.65
+    let fb1 = pFast.nextBacktrackStep()!
+    let fb2 = pFast.nextBacktrackStep()!
+    let fb3 = pFast.nextBacktrackStep()!
+    assert(fb1 + fb2 + fb3 > 0.65 * 1.15, "Fast preset 3 backtracks must exceed 1 full step (0.65), got \(fb1 + fb2 + fb3)")
+    print("PASS: auto backtrack spans >1 full step across 3 attempts and caps maxTier one tier per failure episode")
+
+    // 4) 自动回退启用锚点恢复：上一帧局部失配时，跨回历史锚点位置仍可自动重对齐并无损续拼
+    var anchorSession = StitchSession()
+    let af0 = document(0, height: 600)
+    let af1 = document(280, height: 600)
+    let af2 = document(560, height: 600)
+    anchorSession.start(with: af0, data: pixels(af0))
+    for frame in [af1, af2] {
+        let d = pixels(frame)
+        let a = StitchSession.analyze(reference: anchorSession.previousData!, data: d, height: 600,
+                                      wantReverse: true, topInset: anchorSession.topInset, bottomInset: anchorSession.bottomInset,
+                                      anchorSnapshot: [], currentOffset: anchorSession.currentOffset, allowAnchorRecovery: false)
+        let out = anchorSession.apply(a, image: frame, data: d, allowRollback: true)
+        if case .appended = out {} else { fatalError("Expected append in anchor setup, got \(out)") }
+    }
+    // 模拟回退跨到偏移 220（距离上一帧 560 为 340px，但故意把 reference 换成不匹配噪声以模拟 Codex 上一帧重绘失效）
+    let backFrame = document(220, height: 600)
+    let backData = pixels(backFrame)
+    let corruptedRef = [UInt8](repeating: 120, count: 600 * sampleWidth * 4)
+    let recovered = StitchSession.analyze(
+        reference: corruptedRef, data: backData, height: 600, wantReverse: true,
+        topInset: anchorSession.topInset, bottomInset: anchorSession.bottomInset,
+        anchorSnapshot: anchorSession.anchors.snapshot(), currentOffset: anchorSession.currentOffset,
+        allowAnchorRecovery: true
+    )
+    assert(recovered.recoveredViaAnchor && recovered.rollbackDistance == 340,
+           "Backtrack with anchor recovery must resolve rollback=340 via anchor, got \(recovered)")
+    let rbOut = anchorSession.apply(recovered, image: backFrame, data: backData, allowRollback: true)
+    assert(rbOut == .rolledBack(applied: 340, reachedStart: false, recoveredViaAnchor: true))
+    assert(anchorSession.currentOffset == 220)
+    print("PASS: automatic recovery mode leverages anchor history when previous frame cannot match")
+}
