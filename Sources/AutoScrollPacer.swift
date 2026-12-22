@@ -93,11 +93,33 @@ struct AutoScrollPacer {
         slowSteps = 0
     }
 
-    mutating func slowDownForRecovery() {
+    /// 计算本次自动回退的滚轮比例：三次累计略超 1 个步长（0.35 + 0.40 + 0.45 = 1.20×），
+    /// 前两次先在正向重叠区试探接续，第 3 次能跨回失配起点略上方完成重对齐或锚点恢复。
+    mutating func nextBacktrackStep() -> Double? {
+        let baseStep = max(lastSentFraction ?? recovery.fraction, recovery.fraction)
+        guard recovery.backtrackFraction() != nil else { return nil }
+        let mult: Double
+        switch recovery.attempts {
+        case 1:  mult = 0.35
+        case 2:  mult = 0.40
+        default: mult = 0.45
+        }
+        return min(0.45, max(0.08, baseStep * mult))
+    }
+
+    mutating func slowDownForRecovery(capMaxTier: Bool = true) {
         stableSteps = 0
         tierQualifiedSteps = 0
         overshootRecoverySteps = 0
         slowSteps = 0
+        if capMaxTier {
+            if tier > .initial {
+                let lowered = PaceTier(rawValue: tier.rawValue - 1) ?? .initial
+                maxTier = min(maxTier, lowered)
+            } else if maxTier > .initial {
+                maxTier = .initial
+            }
+        }
         tier = .initial
         minInterval = 0.30
         postScrollWaitNs = 160_000_000

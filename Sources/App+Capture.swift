@@ -521,12 +521,12 @@ extension App {
                     }
                     unstable = 0
                     try Task.checkCancellation()
+                    let wasRecovering = pacer.recovery.attempts > 0
                     let stitchStartNs = DispatchTime.now().uptimeNanoseconds
                     let (data, analysis) = await analyzeCaptureFrame(
-                        image: image, preSampledData: sampledData, allowAnchorRecovery: !sessionAutomatic
+                        image: image, preSampledData: sampledData, allowAnchorRecovery: !sessionAutomatic || wasRecovering
                     )
                     try Task.checkCancellation()
-                    let wasRecovering = pacer.recovery.attempts > 0
                     let outcome: StitchSession.StepOutcome
                     var usedPeriodicOverride = false
                     if let analysis {
@@ -549,7 +549,7 @@ extension App {
                             stopReason = "已达最大分段上限（\(App.maxSegmentCount) 段）自动结束"
                             finish(); break
                         }
-                        if sessionAutomatic, let r = analysis.rollbackDistance, r < 12 {
+                        if sessionAutomatic, !wasRecovering, let r = analysis.rollbackDistance, r < 12 {
                             // 自动触底微回弹不裁图。用户主动上滚时监听器已切换至手动。
                             pacer.recordNonForwardStep()
                             let microEndNs = DispatchTime.now().uptimeNanoseconds
@@ -604,7 +604,7 @@ extension App {
                         outcomeTag = "rewind(\(applied))"
                         Log.write("rewind r=\(applied) viaAnchor=\(viaAnchor) total=\(overallTotalHeight)")
                         unchanged = 0
-                        if sessionAutomatic { pacer.slowDownForRecovery() }
+                        if sessionAutomatic { pacer.slowDownForRecovery(capMaxTier: !wasRecovering) }
                     case .aboveStart:
                         failures = 0
                         updateCaptureBorderWarning(nil)
@@ -645,19 +645,23 @@ extension App {
                         if let metrics = snapshotMetrics {
                             Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: "\(outcome)", metrics: metrics, stitchMs: stitchMs, activeStepMs: activeStepMs, padMs: 0))
                         }
-                        if failures >= 2, let fraction = pacer.recovery.backtrackFraction() {
-                            pacer.slowDownForRecovery()
-                            updateCaptureBorderWarning("自动回退重试中…")
-                            setStatus("自动回退重试 · Esc 完成")
-                            let backStep = pacer.recovery.attempts == 1 ? fraction : min(0.35, fraction * 2)
-                            pacer.scrollSentNs = nil
-                            scrollDown(fraction: -backStep)
-                            failures = 0
-                            try await Task.sleep(nanoseconds: 600_000_000)
-                        } else if pacer.recovery.attempts >= 3 {
-                            switchToManualDuringCapture()
-                            updateCaptureBorderWarning("已转手动 · 向上稍退恢复重叠")
-                            setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 完成")
+                        if failures >= 2 {
+                            if let backStep = pacer.nextBacktrackStep() {
+                                // 单次失配事件仅在首次回退时逐级收紧 maxTier，避免同一次重试连降两级。
+                                pacer.slowDownForRecovery(capMaxTier: pacer.recovery.attempts == 1)
+                                updateCaptureBorderWarning("自动回退重试中…")
+                                setStatus("自动回退重试 · Esc 完成")
+                                let dispatch = session.markScrollDispatch()
+                                pacer.seqBeforeScroll = dispatch.seq
+                                pacer.scrollSentNs = dispatch.sentNs
+                                scrollDown(fraction: -backStep)
+                                failures = 0
+                                try await Task.sleep(nanoseconds: 600_000_000)
+                            } else {
+                                switchToManualDuringCapture()
+                                updateCaptureBorderWarning("已转手动 · 向上稍退恢复重叠")
+                                setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 完成")
+                            }
                         } else {
                             setStatus("等待画面稳定 · Esc 完成")
                             try await Task.sleep(nanoseconds: 180_000_000)
