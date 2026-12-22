@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LongScreencap 实机回归测试页（带行号 / 固定栏 / 懒加载 / 周期卡片）</title>
+<style>
+  :root {
+    --bg: #f7f8fa;
+    --card: #ffffff;
+    --ink: #18202c;
+    --muted: #5c6675;
+    --border: #dfe4ec;
+    --accent: #1d5fbf;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+  }
+  .toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 16px;
+    font-size: 13px;
+  }
+  .toolbar.unpinned { position: static; }
+  .toolbar strong { font-size: 14px; }
+  .toolbar label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+  .metrics {
+    margin-left: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--accent);
+    font-size: 12.5px;
+  }
+  .page {
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 18px 20px 120px;
+  }
+  .banner {
+    background: #eef4ff;
+    border: 1px solid #c9dcfb;
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+    font-size: 13.5px;
+  }
+  .row {
+    display: grid;
+    grid-template-columns: 76px 1fr 120px;
+    gap: 12px;
+    align-items: baseline;
+    padding: 9px 14px;
+    margin-bottom: 6px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .row.alt { background: #fbfcfe; }
+  .row.lazy { border-left: 4px solid #16a34a; background: #f2fbf5; }
+  .row.periodic { border-left: 4px solid #d97706; background: #fffaf0; }
+  .ln {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .tag {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: right;
+  }
+  .fixed-footer {
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    z-index: 20;
+    background: rgba(24, 32, 44, 0.94);
+    color: #fff;
+    padding: 12px 20px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+  }
+  .fixed-footer[hidden], .fab[hidden] { display: none; }
+  .fab {
+    position: fixed;
+    right: 36px;
+    bottom: 68px;
+    z-index: 25;
+    width: 40px;
+    height: 40px;
+    border-radius: 20px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #0f172a;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+    font-size: 18px;
+    cursor: pointer;
+  }
+  .lazy-sentinel {
+    text-align: center;
+    padding: 18px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar" id="toolbar">
+    <strong>LongScreencap 实机验收页</strong>
+    <label><input type="checkbox" id="opt-header" checked> 顶栏固定</label>
+    <label><input type="checkbox" id="opt-footer"> 底部固定栏</label>
+    <label><input type="checkbox" id="opt-fab"> 悬浮回底圆钮</label>
+    <label><input type="checkbox" id="opt-periodic"> 中段周期卡片</label>
+    <label><input type="checkbox" id="opt-lazy"> 触底懒加载(+120行)</label>
+    <label><input type="checkbox" id="opt-jank"> 中段模拟卡顿(65ms)</label>
+    <button type="button" id="btn-reset">回顶并清零计数</button>
+    <span class="metrics" id="metrics">y=0px · wheel=0</span>
+  </div>
+
+  <main class="page">
+    <div class="banner">
+      <strong>验收用法：</strong>框选下方正文区域（可用 <code>⌘⇧R</code> 复测同一选区），在旧节奏（<code>legacyAutoScrollPace=true</code>）与新节奏（<code>false</code>）各测 5 次。
+      检查 <strong>#0001 → 末行</strong> 行号是否严格连续、无缺行/重行/浮层残影，并核对停止/切手动后右上角 <code>wheel</code> 计数不再增长。
+    </div>
+    <div id="list"></div>
+    <div class="lazy-sentinel" id="sentinel">— 已达当前文档底部 —</div>
+  </main>
+
+  <button class="fab" id="fab" hidden title="回到底部">↓</button>
+  <div class="fixed-footer" id="footer" hidden>
+    <span>模拟底部固定输入框 / 操作栏（验收：拼图正文不应重复出现此栏）</span>
+    <span id="footer-pos">scrollY = 0</span>
+  </div>
+
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const elList = document.getElementById('list');
+  const elMetrics = document.getElementById('metrics');
+  const elToolbar = document.getElementById('toolbar');
+  const elFooter = document.getElementById('footer');
+  const elFooterPos = document.getElementById('footer-pos');
+  const elFab = document.getElementById('fab');
+  const elSentinel = document.getElementById('sentinel');
+
+  const optHeader = document.getElementById('opt-header');
+  const optFooter = document.getElementById('opt-footer');
+  const optFab = document.getElementById('opt-fab');
+  const optPeriodic = document.getElementById('opt-periodic');
+  const optLazy = document.getElementById('opt-lazy');
+  const optJank = document.getElementById('opt-jank');
+
+  if (qs.has('header')) optHeader.checked = qs.get('header') === '1';
+  if (qs.has('footer')) optFooter.checked = qs.get('footer') === '1';
+  if (qs.has('fab')) optFab.checked = qs.get('fab') === '1';
+  if (qs.has('periodic')) optPeriodic.checked = qs.get('periodic') === '1';
+  if (qs.has('lazy')) optLazy.checked = qs.get('lazy') === '1';
+  if (qs.has('jank')) optJank.checked = qs.get('jank') === '1';
+
+  const baseRows = Math.max(120, Math.min(3000, Number(qs.get('rows')) || 600));
+  const phrases = [
+    '单调时钟分段记录渲染、判稳、拼接与补齐耗时',
+    '首步限制 45% 探测目标应用真实滚轮倍率',
+    '正文重叠区安全线保障零缺行零重行拼接',
+    '过冲一次先收紧步长并经四步合格后试探恢复',
+    '二次过冲自动锁定保守节奏避免反复回退',
+    '固定顶栏底栏与孤立悬浮按钮自动避让消除',
+    '超长文档在留白行无感切段并保持像素守恒',
+    '用户上滚立即接管转手动并停止派发滚轮事件'
+  ];
+
+  let totalRows = 0;
+  let lazyLoaded = false;
+  let lazyPending = false;
+  let wheelCount = 0;
+
+  function makeRow(num, kind) {
+    const div = document.createElement('div');
+    const pad = String(num).padStart(4, '0');
+    const periodic = kind === 'periodic';
+    div.className = 'row' + (num % 2 === 0 ? ' alt' : '') + (kind === 'lazy' ? ' lazy' : '') + (periodic ? ' periodic' : '');
+    const text = periodic
+      ? `周期模板卡片（槽位 ${(num % 4) + 1}）· 等高近似重复排版检验消歧 · 序号 #${pad}`
+      : `${phrases[num % phrases.length]} · 校验指纹 [${((num * 2654435761) >>> 0).toString(16).slice(0, 6)}]`;
+    const tag = periodic ? `CARD-${(num % 4) + 1}` : (kind === 'lazy' ? 'LAZY-NEW' : `SEC-${String(Math.floor((num - 1) / 50) + 1).padStart(2, '0')}`);
+    div.innerHTML = `<span class="ln">#${pad}</span><span>${text}</span><span class="tag">${tag}</span>`;
+    return div;
+  }
+
+  function renderAll() {
+    elList.innerHTML = '';
+    totalRows = 0;
+    lazyLoaded = false;
+    lazyPending = false;
+    const frag = document.createDocumentFragment();
+    for (let i = 1; i <= baseRows; i++) {
+      const isPeriodic = optPeriodic.checked && i >= 220 && i <= 300;
+      frag.appendChild(makeRow(i, isPeriodic ? 'periodic' : 'normal'));
+      totalRows = i;
+    }
+    elList.appendChild(frag);
+    elSentinel.textContent = optLazy.checked
+      ? `— 已渲染 #0001 ~ #${String(totalRows).padStart(4, '0')}（触底后延迟 400ms 懒加载 120 行）—`
+      : `— 文档终点 #${String(totalRows).padStart(4, '0')} —`;
+  }
+
+  function syncChrome() {
+    elToolbar.classList.toggle('unpinned', !optHeader.checked);
+    elFooter.hidden = !optFooter.checked;
+    elFab.hidden = !optFab.checked;
+  }
+
+  function updateMetrics() {
+    const y = Math.round(window.scrollY);
+    elMetrics.textContent = `y=${y}px · wheel=${wheelCount} · rows=${totalRows}`;
+    elFooterPos.textContent = `scrollY = ${y}px`;
+  }
+
+  window.addEventListener('wheel', () => {
+    wheelCount += 1;
+    if (optJank.checked) {
+      const ratio = window.scrollY / Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      if (ratio >= 0.35 && ratio <= 0.65) {
+        const end = performance.now() + 65;
+        while (performance.now() < end) {}
+      }
+    }
+    updateMetrics();
+  }, { passive: true });
+
+  window.addEventListener('scroll', () => {
+    updateMetrics();
+    if (optLazy.checked && !lazyLoaded && !lazyPending) {
+      const remain = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+      if (remain < 120) {
+        lazyPending = true;
+        elSentinel.textContent = '正在懒加载更多内容（400ms）…';
+        setTimeout(() => {
+          const frag = document.createDocumentFragment();
+          for (let i = 1; i <= 120; i++) {
+            totalRows += 1;
+            frag.appendChild(makeRow(totalRows, 'lazy'));
+          }
+          elList.appendChild(frag);
+          lazyLoaded = true;
+          lazyPending = false;
+          elSentinel.textContent = `— 懒加载完成，文档终点 #${String(totalRows).padStart(4, '0')} —`;
+          updateMetrics();
+        }, 400);
+      }
+    }
+  }, { passive: true });
+
+  for (const el of [optHeader, optFooter, optFab]) el.addEventListener('change', syncChrome);
+  for (const el of [optPeriodic, optLazy]) el.addEventListener('change', renderAll);
+  document.getElementById('btn-reset').addEventListener('click', () => {
+    wheelCount = 0;
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    renderAll();
+    updateMetrics();
+  });
+  elFab.addEventListener('click', () => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' }));
+
+  syncChrome();
+  renderAll();
+  updateMetrics();
+})();
+</script>
+</body>
+</html>

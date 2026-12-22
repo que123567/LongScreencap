@@ -1467,3 +1467,651 @@ do {
     assert(pacer.postScrollDelayNs(unchanged: 8) == 500_000_000)
     print("PASS: automatic probe, calibration, periodic checks and recovery pacing")
 }
+
+// 两级自适应调频：3 步合格升一级（140/40），再 3 步合格升二级（120/30）；
+// 稳妥档与旧节奏开关均不升档；异常步骤打断连续计数；响应变慢逐级退档并封顶防震荡。
+do {
+    func forward(_ pacer: inout AutoScrollPacer, userFraction: Double, shift: Int, activeMs: Double,
+                 receivedNewFrame: Bool = true, unambiguous: Bool = true) {
+        pacer.lastSentFraction = pacer.nextStepFraction()
+        pacer.calibrateAfterForwardStep(
+            shift: shift, viewportHeight: 1000, topInset: 0, bottomInset: 0,
+            topOverlay: 0, bottomOverlay: 0, userFraction: userFraction, wasRecovering: false,
+            receivedNewFrame: receivedNewFrame, unambiguousForward: unambiguous, activeStepMs: activeMs
+        )
+    }
+
+    // 1. 标准档快响应页：3 步升一级，再 3 步升二级。
+    var fast = AutoScrollPacer(scrollFraction: 0.50)
+    assert(fast.tier == .initial && fast.minInterval == 0.18 && fast.postScrollWaitNs == 80_000_000)
+    forward(&fast, userFraction: 0.50, shift: 450, activeMs: 143) // 校准步（第 1 步）
+    assert(fast.tier == .initial && fast.tierQualifiedSteps == 1)
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 143) // 第 2 步
+    assert(fast.tier == .initial && fast.tierQualifiedSteps == 2)
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 143) // 第 3 步 -> 一级
+    assert(fast.tier == .fast1 && fast.minInterval == 0.14 && fast.postScrollWaitNs == 40_000_000)
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 103) // 一级第 1 步
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 103) // 一级第 2 步
+    assert(fast.tier == .fast1)
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 103) // 一级第 3 步 -> 二级
+    assert(fast.tier == .fast2 && fast.minInterval == 0.12 && fast.postScrollWaitNs == 30_000_000)
+
+    // 二级遇单步抖动不退档；连续两步超时才逐级退回一级，并封顶在一级防止震荡。
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 148)
+    assert(fast.tier == .fast2)
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 105)
+    assert(fast.tier == .fast2 && fast.slowSteps == 0)
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 148)
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 148)
+    assert(fast.tier == .fast1 && fast.maxTier == .fast1 && fast.minInterval == 0.14 && fast.postScrollWaitNs == 40_000_000)
+    for _ in 0..<5 { forward(&fast, userFraction: 0.50, shift: 500, activeMs: 100) }
+    assert(fast.tier == .fast1) // 封顶一级，不再冲回二级
+
+    // 一级再遇连续两步超时，继续退回初始档并封顶。
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 172)
+    forward(&fast, userFraction: 0.50, shift: 500, activeMs: 172)
+    assert(fast.tier == .initial && fast.maxTier == .initial && fast.minInterval == 0.18 && fast.postScrollWaitNs == 80_000_000)
+
+    // 2. 慢响应页（> 185ms）不升档，稳留在 180/80。
+    var slow = AutoScrollPacer(scrollFraction: 0.50)
+    forward(&slow, userFraction: 0.50, shift: 450, activeMs: 192)
+    for _ in 0..<6 { forward(&slow, userFraction: 0.50, shift: 500, activeMs: 192) }
+    assert(slow.tier == .initial && slow.minInterval == 0.18 && slow.postScrollWaitNs == 80_000_000)
+
+    // 3. 稳妥档（25%）与 legacyPace 开关均保留原 180/80 节奏。
+    var gentle = AutoScrollPacer(scrollFraction: 0.25)
+    for _ in 0..<8 { forward(&gentle, userFraction: 0.25, shift: 250, activeMs: 100) }
+    assert(gentle.tier == .initial && gentle.minInterval == 0.18 && gentle.postScrollWaitNs == 80_000_000)
+
+    var legacy = AutoScrollPacer(scrollFraction: 0.50, legacyPace: true)
+    forward(&legacy, userFraction: 0.50, shift: 450, activeMs: 100)
+    for _ in 0..<8 { forward(&legacy, userFraction: 0.50, shift: 500, activeMs: 100) }
+    assert(legacy.tier == .initial && legacy.minInterval == 0.18 && legacy.postScrollWaitNs == 80_000_000)
+
+    // 4. 非正向步、无新帧、周期冲突覆盖、偏离倍率预测均中断合格计数。
+    var interrupted = AutoScrollPacer(scrollFraction: 0.50)
+    forward(&interrupted, userFraction: 0.50, shift: 450, activeMs: 140)
+    forward(&interrupted, userFraction: 0.50, shift: 500, activeMs: 140)
+    assert(interrupted.tierQualifiedSteps == 2)
+    interrupted.recordNonForwardStep()
+    assert(interrupted.tierQualifiedSteps == 0)
+    forward(&interrupted, userFraction: 0.50, shift: 500, activeMs: 140)
+    forward(&interrupted, userFraction: 0.50, shift: 500, activeMs: 140)
+    forward(&interrupted, userFraction: 0.50, shift: 500, activeMs: 140, receivedNewFrame: false)
+    assert(interrupted.tier == .initial && interrupted.tierQualifiedSteps == 0)
+    forward(&interrupted, userFraction: 0.50, shift: 500, activeMs: 140)
+    forward(&interrupted, userFraction: 0.50, shift: 500, activeMs: 140)
+    forward(&interrupted, userFraction: 0.50, shift: 500, activeMs: 140, unambiguous: false)
+    assert(interrupted.tier == .initial && interrupted.tierQualifiedSteps == 0)
+    forward(&interrupted, userFraction: 0.50, shift: 500, activeMs: 140)
+    forward(&interrupted, userFraction: 0.50, shift: 500, activeMs: 140)
+    forward(&interrupted, userFraction: 0.50, shift: 200, activeMs: 140) // 远低于 500 预测位移
+    assert(interrupted.tier == .initial && interrupted.tierQualifiedSteps == 0)
+
+    // 5. 首次过冲后 4 步合格试探恢复至 180/80（封顶初始档）；二次过冲永久锁在 300/140；legacy 模式首次即永锁。
+    var overshoot = AutoScrollPacer(scrollFraction: 0.50)
+    forward(&overshoot, userFraction: 0.50, shift: 450, activeMs: 140) // gain=1.0
+    forward(&overshoot, userFraction: 0.50, shift: 800, activeMs: 140) // 首次过冲 (> safeCeiling 0.72)
+    assert(overshoot.accelLocked && overshoot.overshootCount == 1 && overshoot.minInterval == 0.30 && overshoot.postScrollWaitNs == 140_000_000)
+    for step in 1...4 {
+        let sent = overshoot.nextStepFraction()
+        let predicted = Int((1000.0 * sent * overshoot.measuredGain).rounded())
+        forward(&overshoot, userFraction: 0.50, shift: min(620, predicted), activeMs: 200)
+        if step < 4 { assert(overshoot.accelLocked) }
+    }
+    assert(!overshoot.accelLocked && overshoot.minInterval == 0.18 && overshoot.postScrollWaitNs == 80_000_000 && overshoot.maxTier == .initial)
+    // 恢复后再连走 5 步快响应也不再冲 140/120。
+    for _ in 0..<5 {
+        let sent = overshoot.nextStepFraction()
+        let predicted = Int((1000.0 * sent * overshoot.measuredGain).rounded())
+        forward(&overshoot, userFraction: 0.50, shift: min(620, predicted), activeMs: 120)
+    }
+    assert(overshoot.tier == .initial && overshoot.minInterval == 0.18)
+    // 第二次过冲：本轮不再试探恢复。
+    forward(&overshoot, userFraction: 0.50, shift: 800, activeMs: 140)
+    assert(overshoot.accelLocked && overshoot.overshootCount == 2 && overshoot.minInterval == 0.30)
+    for _ in 0..<10 {
+        let sent = overshoot.nextStepFraction()
+        let predicted = Int((1000.0 * sent * overshoot.measuredGain).rounded())
+        forward(&overshoot, userFraction: 0.50, shift: min(620, predicted), activeMs: 200)
+    }
+    assert(overshoot.accelLocked && overshoot.minInterval == 0.30 && overshoot.postScrollWaitNs == 140_000_000)
+
+    var legacyOvershoot = AutoScrollPacer(scrollFraction: 0.50, legacyPace: true)
+    forward(&legacyOvershoot, userFraction: 0.50, shift: 450, activeMs: 140)
+    forward(&legacyOvershoot, userFraction: 0.50, shift: 800, activeMs: 140)
+    for _ in 0..<10 {
+        let sent = legacyOvershoot.nextStepFraction()
+        let predicted = Int((1000.0 * sent * legacyOvershoot.measuredGain).rounded())
+        forward(&legacyOvershoot, userFraction: 0.50, shift: min(620, predicted), activeMs: 200)
+    }
+    assert(legacyOvershoot.accelLocked && legacyOvershoot.minInterval == 0.30)
+
+    // 6. 单调时钟补齐间隔计算。
+    var mono = AutoScrollPacer(scrollFraction: 0.50)
+    mono.scrollSentNs = 1_000_000_000
+    assert(mono.remainingIntervalNs(nowNs: 1_120_000_000) == 60_000_000)
+    assert(mono.remainingIntervalNs(nowNs: 1_200_000_000) == 0)
+    print("PASS: two-tier adaptive pacing, anti-oscillation step-down, interruption reset and overshoot recovery")
+}
+
+func runAsync(_ body: @escaping @Sendable () async throws -> Void) {
+    let sem = DispatchSemaphore(value: 0)
+    var failure: Error?
+    Task {
+        do { try await body() } catch { failure = error }
+        sem.signal()
+    }
+    sem.wait()
+    if let failure { fatalError("async test failed: \(failure)") }
+}
+
+// CaptureSession 异步判稳回归：发轮基准无新帧宽限、动画中断、切手动及任务取消。
+do {
+    @Sendable func solidBuffer(gray: UInt8) -> CVPixelBuffer {
+        var result: CVPixelBuffer?
+        let status = CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &result)
+        precondition(status == kCVReturnSuccess)
+        let frame = result!
+        CVPixelBufferLockBaseAddress(frame, [])
+        let base = CVPixelBufferGetBaseAddress(frame)!
+        let stride = CVPixelBufferGetBytesPerRow(frame)
+        memset(base, Int32(gray), stride * 64)
+        CVPixelBufferUnlockBaseAddress(frame, [])
+        return frame
+    }
+
+    // 1. 延迟出帧（滚后 70ms 才到新帧，早于 120ms 发轮基准宽限）：即使仅等 15ms 进入判稳也能等来新帧并记录 renderMs。
+    runAsync {
+        let session = CaptureSession()
+        session.receiveFrame(solidBuffer(gray: 30))
+        let dispatch = session.markScrollDispatch()
+        Task {
+            try? await Task.sleep(nanoseconds: 70_000_000)
+            session.receiveFrame(solidBuffer(gray: 180))
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        let hit = try await session.stableSnapshot(
+            after: dispatch.seq,
+            scrollSentNs: dispatch.sentNs,
+            noFrameGraceNs: 140_000_000,
+            pollIntervalNs: 10_000_000
+        )
+        assert(hit != nil)
+        assert(hit!.data[0] == 180)
+        assert(hit!.metrics.receivedNewFrame)
+        assert((hit!.metrics.renderMs ?? 0) >= 55.0)
+        assert((hit!.metrics.postLastFrameWaitMs ?? -1) >= 0)
+    }
+
+    // 2. 持续动画中途停稳：变化帧期间重置连续计数，停稳后返回最终静止帧。
+    runAsync {
+        let session = CaptureSession()
+        session.receiveFrame(solidBuffer(gray: 10))
+        let dispatch = session.markScrollDispatch()
+        Task {
+            for gray: UInt8 in [50, 90, 130, 210] {
+                try? await Task.sleep(nanoseconds: 18_000_000)
+                session.receiveFrame(solidBuffer(gray: gray))
+            }
+        }
+        let hit = try await session.stableSnapshot(
+            after: dispatch.seq,
+            scrollSentNs: dispatch.sentNs,
+            noFrameGraceNs: 80_000_000,
+            pollIntervalNs: 12_000_000
+        )
+        assert(hit != nil && hit!.data[0] == 210 && hit!.metrics.receivedNewFrame)
+    }
+
+    // 3. 判稳期间用户切手动（buffersFrames = true）：立即返回 nil 交由手动队列接管。
+    runAsync {
+        let session = CaptureSession()
+        session.receiveFrame(solidBuffer(gray: 40))
+        let dispatch = session.markScrollDispatch()
+        Task {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            session.buffersFrames = true
+        }
+        let hit = try await session.stableSnapshot(
+            after: dispatch.seq,
+            scrollSentNs: dispatch.sentNs,
+            noFrameGraceNs: 200_000_000,
+            pollIntervalNs: 10_000_000
+        )
+        assert(hit == nil)
+    }
+
+    // 4. 任务取消：立即抛出 CancellationError 不挂起。
+    runAsync {
+        let session = CaptureSession()
+        session.receiveFrame(solidBuffer(gray: 40))
+        let dispatch = session.markScrollDispatch()
+        let task = Task {
+            try await session.stableSnapshot(
+                after: dispatch.seq,
+                scrollSentNs: dispatch.sentNs,
+                noFrameGraceNs: 500_000_000,
+                pollIntervalNs: 10_000_000
+            )
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        task.cancel()
+        do {
+            _ = try await task.value
+            fatalError("expected cancellation")
+        } catch is CancellationError {
+            // expected
+        }
+    }
+    print("PASS: CaptureSession scroll-based grace, animation settle, manual handoff and cancellation")
+}
+
+// 端到端自动滚动集成压测：串联真实 CaptureSession + StitchSession + AutoScrollPacer，
+// 覆盖快/慢/波动/动画/延迟出帧/过冲恢复/懒加载/跨段封存/稳妥与快速档，逐像素核对长图真值。
+do {
+    let simWidth = 160
+    let simHeight = 300
+
+    @Sendable func makeDocPixelBuffer(offset: Int, width: Int = simWidth, height: Int = simHeight,
+                                      chrome: Bool = false, floatingButton: Bool = false) -> CVPixelBuffer {
+        var result: CVPixelBuffer?
+        let status = CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &result)
+        precondition(status == kCVReturnSuccess)
+        let buffer = result!
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        let topBar = chrome ? 28 : 0
+        let bottomBar = chrome ? 48 : 0
+        for y in 0..<height {
+            let isFixed = y < topBar || y >= height - bottomBar
+            let rowId = isFixed ? (y + 50_000) : (y + offset)
+            let rowPtr = base + y * stride
+            for x in 0..<width {
+                var h = UInt64(rowId + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+                h ^= h >> 23
+                let r = UInt8(h & 0xFF)
+                let g = UInt8((h >> 8) & 0xFF)
+                let b = UInt8((h >> 16) & 0xFF)
+                // 32BGRA 小端字节序：[B, G, R, A]
+                let p = x * 4
+                rowPtr[p] = b
+                rowPtr[p + 1] = g
+                rowPtr[p + 2] = r
+                rowPtr[p + 3] = 255
+            }
+        }
+        if floatingButton {
+            // 在底栏上方 16px 处画一个 28×28 孤立高对比度圆角按钮，验证高速滚屏下同样零残留。
+            let btnBottom = height - bottomBar - 16
+            let btnTop = max(topBar + 4, btnBottom - 28)
+            let btnLeft = width / 2 - 14
+            let btnRight = btnLeft + 28
+            for y in btnTop..<btnBottom {
+                let rowPtr = base + y * stride
+                for x in btnLeft..<btnRight {
+                    let p = x * 4
+                    rowPtr[p] = 240; rowPtr[p + 1] = 240; rowPtr[p + 2] = 240; rowPtr[p + 3] = 255
+                }
+            }
+        }
+        return buffer
+    }
+
+    /// 生成期望的整张无浮层正文真值字节（首屏顶栏 + 全量滚动正文 + 末屏底栏）。
+    @Sendable func expectedBodyRGB(finalOffset: Int, width: Int = simWidth, height: Int = simHeight, chrome: Bool = false) -> [UInt8] {
+        let topBar = chrome ? 28 : 0
+        let bottomBar = chrome ? 48 : 0
+        let totalH = height + finalOffset
+        var out = [UInt8](repeating: 0, count: width * totalH * 3)
+        for y in 0..<totalH {
+            let rowId: Int
+            if y < topBar {
+                rowId = y + 50_000
+            } else if y >= totalH - bottomBar {
+                rowId = (height - (totalH - y)) + 50_000
+            } else {
+                rowId = y
+            }
+            for x in 0..<width {
+                var h = UInt64(rowId + 1) &* 6364136223846793005 &+ UInt64(x + 1) &* 1442695040888963407
+                h ^= h >> 23
+                let dst = (y * width + x) * 3
+                out[dst] = UInt8(h & 0xFF)
+                out[dst + 1] = UInt8((h >> 8) & 0xFF)
+                out[dst + 2] = UInt8((h >> 16) & 0xFF)
+            }
+        }
+        return out
+    }
+
+    @Sendable func extractRGB(_ image: CGImage) -> [UInt8] {
+        let w = image.width, h = image.height
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        rgba.withUnsafeMutableBytes { buf in
+            let ctx = CGContext(
+                data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        var rgb = [UInt8](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) {
+            rgb[i * 3] = rgba[i * 4]
+            rgb[i * 3 + 1] = rgba[i * 4 + 1]
+            rgb[i * 3 + 2] = rgba[i * 4 + 2]
+        }
+        return rgb
+    }
+
+    // 先收到内容相同的重绘，再收到真正的半屏位移。按判稳结果依次注入帧，
+    // 避免依赖两个睡眠任务恰好以特定顺序唤醒。
+    runAsync {
+        let session = CaptureSession()
+        var stitch = StitchSession()
+        let frames = [0, 150, 300].map { makeDocPixelBuffer(offset: $0) }
+        session.receiveFrame(frames[0])
+        let first = try await session.stableSnapshot(pollIntervalNs: 1_000_000)!
+        stitch.start(with: first.image, data: first.data)
+
+        let firstWheel = session.markScrollDispatch()
+        for index in frames.indices {
+            let wheel = index == 2 ? session.markScrollDispatch() : firstWheel
+            session.receiveFrame(frames[index])
+            let hit = try await session.stableSnapshot(
+                after: wheel.seq, scrollSentNs: wheel.sentNs, pollIntervalNs: 1_000_000
+            )!
+            let analysis = StitchSession.analyze(
+                reference: stitch.previousData!, data: hit.data, height: hit.image.height,
+                wantReverse: true, topInset: stitch.topInset, bottomInset: stitch.bottomInset,
+                anchorSnapshot: [], currentOffset: stitch.currentOffset, allowAnchorRecovery: false
+            )
+            assert(hit.metrics.receivedNewFrame)
+            let recheck = hit.metrics.needsScrollRecheck(shift: analysis.peeledShift)
+            assert(recheck == (index == 0))
+            if recheck { continue }
+            let outcome = stitch.apply(analysis, image: hit.image, data: hit.data, allowRollback: true)
+            guard case .appended(150, _, _) = outcome else { fatalError("lost overlap: \(outcome)") }
+        }
+        assert(stitch.totalHeight == 600)
+        let image = stitchParts(stitch.assembler.allParts())!
+        assert(extractRGB(image) == expectedBodyRGB(finalOffset: 300))
+
+        // 到底时即使不断重绘，宽限也只能从原发轮时间算起。
+        let expired = session.markScrollDispatch(at: DispatchTime.now().uptimeNanoseconds - 300_000_000)
+        session.receiveFrame(frames[2])
+        let bottom = try await session.stableSnapshot(
+            after: expired.seq, scrollSentNs: expired.sentNs, pollIntervalNs: 1_000_000
+        )!
+        assert(!bottom.metrics.needsScrollRecheck(shift: 0))
+    }
+    print("PASS: duplicate redraw waits for real scroll, preserves both half-screen steps and allows bottom detection")
+
+    struct SimStepPlan {
+        let gain: Double
+        let renderDelayMs: UInt64
+        let animationFrames: Int
+        let lazyExtendOnUnchanged: Int? // 在第几次 unchanged 时扩展文档高度
+    }
+
+    struct SimResult {
+        let stitched: CGImage
+        let finalOffset: Int
+        let steps: Int
+        let elapsedMs: Double
+        let endTier: PaceTier
+        let maxTierReached: PaceTier
+        let endMaxTierCap: PaceTier
+        let overshootCount: Int
+        let accelLocked: Bool
+        let noMatchCount: Int
+        let activeMsLog: [Double]
+    }
+
+    func runIntegratedAutoScroll(
+        userFraction: Double,
+        legacyPace: Bool,
+        maxOffset initialMaxOffset: Int,
+        maxSteps: Int = 30,
+        chrome: Bool = false,
+        floatingButton: Bool = false,
+        sealAtStep: Int? = nil,
+        planForStep: @escaping @Sendable (Int) -> SimStepPlan
+    ) -> SimResult {
+        let sem = DispatchSemaphore(value: 0)
+        var box: SimResult?
+        var failure: Error?
+        Task {
+            do {
+                let session = CaptureSession()
+                var stitch = StitchSession()
+                var pacer = AutoScrollPacer(scrollFraction: userFraction, legacyPace: legacyPace)
+                var sealedImages: [CGImage] = []
+                var currentOffset = 0
+                var maxOffset = initialMaxOffset
+                var unchanged = 0
+                var steps = 0
+                var noMatchCount = 0
+                var maxTierReached: PaceTier = .initial
+                var lazyExtended = false
+                var activeMsLog: [Double] = []
+
+                session.receiveFrame(makeDocPixelBuffer(offset: 0, chrome: chrome, floatingButton: floatingButton))
+                guard let first = try await session.stableSnapshot() else {
+                    fatalError("first frame missing")
+                }
+                stitch.start(with: first.image, data: first.data)
+
+                let loopStartNs = DispatchTime.now().uptimeNanoseconds
+                while steps < maxSteps {
+                    let padNs = pacer.remainingIntervalNs()
+                    if padNs > 0 { try await Task.sleep(nanoseconds: padNs) }
+
+                    let stepIndex = steps
+                    let plan = planForStep(stepIndex)
+                    let frac = pacer.nextStepFraction()
+                    pacer.lastSentFraction = frac
+
+                    let rawDelta = Int((Double(simHeight) * frac * plan.gain).rounded())
+                    let startOffset = currentOffset
+                    let targetOffset = min(maxOffset, currentOffset + max(1, rawDelta))
+                    let moved = targetOffset - startOffset
+                    currentOffset = targetOffset
+
+                    let animCount = max(1, plan.animationFrames)
+                    let delayMs = plan.renderDelayMs
+                    // 先构造帧再锁定发轮时间，彻底隔离 -Onone 造图开销与真实渲染延迟。
+                    let prebuilt: [CVPixelBuffer] = moved > 0
+                        ? (1...animCount).map { f in
+                            makeDocPixelBuffer(offset: startOffset + moved * f / animCount, chrome: chrome, floatingButton: floatingButton)
+                        }
+                        : []
+                    let dispatch = session.markScrollDispatch()
+                    pacer.seqBeforeScroll = dispatch.seq
+                    pacer.scrollSentNs = dispatch.sentNs
+
+                    if !prebuilt.isEmpty {
+                        Task {
+                            for f in 1...animCount {
+                                let tMs = max(1, delayMs * UInt64(f) / UInt64(animCount))
+                                let prevMs = f == 1 ? 0 : (delayMs * UInt64(f - 1) / UInt64(animCount))
+                                if tMs > prevMs {
+                                    try? await Task.sleep(nanoseconds: (tMs - prevMs) * 1_000_000)
+                                }
+                                session.receiveFrame(prebuilt[f - 1])
+                            }
+                        }
+                    }
+
+                    try await Task.sleep(nanoseconds: pacer.postScrollDelayNs(unchanged: unchanged))
+                    guard let hit = try await session.stableSnapshot(after: pacer.seqBeforeScroll, scrollSentNs: pacer.scrollSentNs) else {
+                        fatalError("stableSnapshot unexpectedly returned nil at step \(stepIndex)")
+                    }
+                    let analysis = StitchSession.analyze(
+                        reference: stitch.previousData!, data: hit.data, height: hit.image.height,
+                        wantReverse: true, topInset: stitch.topInset, bottomInset: stitch.bottomInset,
+                        anchorSnapshot: [], currentOffset: stitch.currentOffset, allowAnchorRecovery: false
+                    )
+                    let outcome = stitch.apply(analysis, image: hit.image, data: hit.data, allowRollback: true)
+                    // test.sh 使用 -Onone 编译，未优化像素循环比 -O 慢 ~20×；此处按真实判稳耗时 + 1.5ms（-O 实测拼接中位数）输入调速器，
+                    // 真实 -O 端到端含分析耗时由 benchmark-pace.sh 验证。
+                    let activeMs = pacer.scrollSentNs.map {
+                        (hit.metrics.settledAtNs >= $0 ? Double(hit.metrics.settledAtNs - $0) / 1_000_000.0 : 0) + 1.5
+                    }
+                    if let activeMs { activeMsLog.append(activeMs) }
+
+                    switch outcome {
+                    case .appended(let d, let top, let bottom):
+                        steps += 1
+                        unchanged = 0
+                        pacer.calibrateAfterForwardStep(
+                            shift: d, viewportHeight: hit.image.height,
+                            topInset: stitch.topInset, bottomInset: stitch.bottomInset,
+                            topOverlay: top, bottomOverlay: bottom,
+                            userFraction: userFraction, wasRecovering: false,
+                            receivedNewFrame: hit.metrics.receivedNewFrame,
+                            unambiguousForward: true,
+                            activeStepMs: activeMs,
+                            pollAttempts: hit.metrics.pollAttempts
+                        )
+                        if pacer.tier > maxTierReached { maxTierReached = pacer.tier }
+                        if let sealStep = sealAtStep, steps == sealStep {
+                            let parts = stitch.sealSegment(maxSearchFromBottom: 40)!
+                            sealedImages.append(stitchParts(parts)!)
+                        }
+                    case .refreshedTail:
+                        pacer.recordNonForwardStep()
+                        unchanged += 1
+                        if !lazyExtended, let trigger = plan.lazyExtendOnUnchanged, unchanged == trigger {
+                            lazyExtended = true
+                            maxOffset += simHeight
+                        }
+                        if unchanged >= 5 {
+                            steps = maxSteps // 触底结束
+                        }
+                    case .noMatch, .periodicConflict:
+                        noMatchCount += 1
+                        pacer.recordNonForwardStep()
+                        // 模拟过冲失配回退半步恢复
+                        currentOffset = max(startOffset, currentOffset - moved / 2)
+                        session.receiveFrame(makeDocPixelBuffer(offset: currentOffset, chrome: chrome, floatingButton: floatingButton))
+                        pacer.slowDownForRecovery()
+                    default:
+                        fatalError("unexpected outcome \(outcome) at step \(stepIndex)")
+                    }
+                }
+                let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- loopStartNs) / 1_000_000.0
+                let stitched = stitchParts(sealedImages + stitch.assembler.allParts())!
+                box = SimResult(
+                    stitched: stitched, finalOffset: currentOffset, steps: steps, elapsedMs: elapsedMs,
+                    endTier: pacer.tier, maxTierReached: maxTierReached, endMaxTierCap: pacer.maxTier,
+                    overshootCount: pacer.overshootCount, accelLocked: pacer.accelLocked, noMatchCount: noMatchCount,
+                    activeMsLog: activeMsLog
+                )
+            } catch {
+                failure = error
+            }
+            sem.signal()
+        }
+        sem.wait()
+        if let failure { fatalError("integrated auto-scroll test failed: \(failure)") }
+        return box!
+    }
+
+    // 场景 1：快响应长文（15ms 出帧，12 步，标准档）—— 新版升到 tier2、逐像素一致、且明显快于 legacyPace。
+    let fastNew = runIntegratedAutoScroll(userFraction: 0.50, legacyPace: false, maxOffset: 5000, maxSteps: 12) { _ in
+        SimStepPlan(gain: 1.0, renderDelayMs: 15, animationFrames: 1, lazyExtendOnUnchanged: nil)
+    }
+    let fastOld = runIntegratedAutoScroll(userFraction: 0.50, legacyPace: true, maxOffset: 5000, maxSteps: 12) { _ in
+        SimStepPlan(gain: 1.0, renderDelayMs: 15, animationFrames: 1, lazyExtendOnUnchanged: nil)
+    }
+    assert(fastNew.endTier == .fast2 && fastOld.endTier == .initial,
+           "fastNew end=\(fastNew.endTier.label) max=\(fastNew.maxTierReached.label) cap=\(fastNew.endMaxTierCap.label) noMatch=\(fastNew.noMatchCount) activeMs=\(fastNew.activeMsLog.map { Int($0.rounded()) })")
+    assert(fastNew.noMatchCount == 0 && fastOld.noMatchCount == 0)
+    assert(fastNew.stitched.height == simHeight + fastNew.finalOffset)
+    assert(extractRGB(fastNew.stitched) == expectedBodyRGB(finalOffset: fastNew.finalOffset))
+    assert(extractRGB(fastOld.stitched) == expectedBodyRGB(finalOffset: fastOld.finalOffset))
+    assert(fastNew.elapsedMs < fastOld.elapsedMs * 0.88,
+           "new pace (\(fastNew.elapsedMs)ms) should beat legacy (\(fastOld.elapsedMs)ms)")
+    print(String(format: "PASS: integrated fast page A/B (new=%.0fms tier=%@ vs legacy=%.0fms, pixel-exact)",
+                 fastNew.elapsedMs, fastNew.endTier.label, fastOld.elapsedMs))
+
+    // 场景 2：慢响应页（85ms 出帧）—— 稳留 initial 不盲目升档，零回退，逐像素一致。
+    let slowNew = runIntegratedAutoScroll(userFraction: 0.50, legacyPace: false, maxOffset: 5000, maxSteps: 6) { _ in
+        SimStepPlan(gain: 1.0, renderDelayMs: 85, animationFrames: 1, lazyExtendOnUnchanged: nil)
+    }
+    assert(slowNew.maxTierReached == .initial && slowNew.endTier == .initial && slowNew.noMatchCount == 0)
+    assert(extractRGB(slowNew.stitched) == expectedBodyRGB(finalOffset: slowNew.finalOffset))
+    print("PASS: integrated slow page (85ms render) stays at initial without oscillation")
+
+    // 场景 3：中途卡顿（前 9 步 15ms 升至 tier2，第 10 步 170ms 极端延迟 + 后续 85ms 慢渲染）——
+    // 发轮基准 230ms 宽限接住延迟帧，不误判触底，随后逐级退档并封顶防震荡，逐像素一致。
+    let slowdown = runIntegratedAutoScroll(userFraction: 0.50, legacyPace: false, maxOffset: 6000, maxSteps: 14) { idx in
+        if idx < 9 {
+            return SimStepPlan(gain: 1.0, renderDelayMs: 15, animationFrames: 1, lazyExtendOnUnchanged: nil)
+        } else if idx == 9 {
+            return SimStepPlan(gain: 1.0, renderDelayMs: 170, animationFrames: 1, lazyExtendOnUnchanged: nil)
+        } else {
+            return SimStepPlan(gain: 1.0, renderDelayMs: 85, animationFrames: 1, lazyExtendOnUnchanged: nil)
+        }
+    }
+    assert(slowdown.maxTierReached == .fast2,
+           "slowdown max=\(slowdown.maxTierReached.label) activeMs=\(slowdown.activeMsLog.map { Int($0.rounded()) })")
+    assert(slowdown.endTier < .fast2 && slowdown.endMaxTierCap < .fast2,
+           "slowdown end=\(slowdown.endTier.label) cap=\(slowdown.endMaxTierCap.label)")
+    assert(slowdown.noMatchCount == 0)
+    assert(extractRGB(slowdown.stitched) == expectedBodyRGB(finalOffset: slowdown.finalOffset))
+    print("PASS: integrated mid-capture slowdown + 170ms delayed frame handled cleanly without false bottom")
+
+    // 场景 4：顶底固定栏 + 底部悬浮按钮 + 3 帧平滑动画（共 45ms）—— 动画停稳后浮层零残留、正文逐像素一致。
+    let animatedChrome = runIntegratedAutoScroll(
+        userFraction: 0.50, legacyPace: false, maxOffset: 5000, maxSteps: 8, chrome: true, floatingButton: true
+    ) { _ in
+        SimStepPlan(gain: 1.0, renderDelayMs: 45, animationFrames: 3, lazyExtendOnUnchanged: nil)
+    }
+    assert(animatedChrome.noMatchCount == 0)
+    // 校验除末屏底栏上方悬浮按钮所在最后一段之外的所有正文行（末屏保留窗口实际画面）完全无按钮残影。
+    let stitchedRGB = extractRGB(animatedChrome.stitched)
+    let truthRGB = expectedBodyRGB(finalOffset: animatedChrome.finalOffset, chrome: true)
+    let safeCheckRows = animatedChrome.stitched.height - simHeight // 全部已提交滚动正文区
+    assert(safeCheckRows > 450)
+    assert(Array(stitchedRGB.prefix(safeCheckRows * simWidth * 3)) == Array(truthRGB.prefix(safeCheckRows * simWidth * 3)))
+    print("PASS: integrated fixed chrome + floating button + 3-frame smooth scroll animation leaves zero ghosts")
+
+    // 场景 5：过冲（1.75× 倍率突增）→ 保持 1.75× 稳走 4 步触发 180/80 试探恢复 → 2.4× 二次过冲永久锁 300/140，全图逐像素一致。
+    let overshootSim = runIntegratedAutoScroll(userFraction: 0.50, legacyPace: false, maxOffset: 8000, maxSteps: 13) { idx in
+        if idx == 0 {
+            return SimStepPlan(gain: 1.0, renderDelayMs: 15, animationFrames: 1, lazyExtendOnUnchanged: nil)
+        } else if idx <= 5 {
+            return SimStepPlan(gain: 1.75, renderDelayMs: 15, animationFrames: 1, lazyExtendOnUnchanged: nil)
+        } else {
+            return SimStepPlan(gain: 2.40, renderDelayMs: 15, animationFrames: 1, lazyExtendOnUnchanged: nil)
+        }
+    }
+    assert(overshootSim.overshootCount >= 2 && overshootSim.accelLocked && overshootSim.endMaxTierCap == .initial,
+           "overshoot count=\(overshootSim.overshootCount) locked=\(overshootSim.accelLocked) cap=\(overshootSim.endMaxTierCap.label)")
+    assert(extractRGB(overshootSim.stitched) == expectedBodyRGB(finalOffset: overshootSim.finalOffset))
+    print("PASS: integrated overshoot recovery probe and second-overshoot conservative lock")
+
+    // 场景 6：跨段封存 + 快速档（85%）+ 底部懒加载（第 2 次无变化后延迟追加一屏再真正触底）。
+    let sealedLazy = runIntegratedAutoScroll(
+        userFraction: 0.85, legacyPace: false, maxOffset: 1500, maxSteps: 20, sealAtStep: 5
+    ) { _ in
+        SimStepPlan(gain: 1.0, renderDelayMs: 15, animationFrames: 1, lazyExtendOnUnchanged: 2)
+    }
+    assert(sealedLazy.maxTierReached >= .fast1)
+    assert(sealedLazy.finalOffset == 1500 + simHeight) // 确认接住了懒加载新增的一整屏
+    assert(extractRGB(sealedLazy.stitched) == expectedBodyRGB(finalOffset: sealedLazy.finalOffset))
+    print("PASS: integrated fast preset (85%) + mid-capture segment seal + lazy-load bottom continuation")
+
+    // 场景 7：稳妥档（25%）全程不升档且逐像素一致。
+    let gentleSim = runIntegratedAutoScroll(userFraction: 0.25, legacyPace: false, maxOffset: 5000, maxSteps: 7) { _ in
+        SimStepPlan(gain: 1.0, renderDelayMs: 10, animationFrames: 1, lazyExtendOnUnchanged: nil)
+    }
+    assert(gentleSim.maxTierReached == .initial && gentleSim.endTier == .initial)
+    assert(extractRGB(gentleSim.stitched) == expectedBodyRGB(finalOffset: gentleSim.finalOffset))
+    print("PASS: integrated gentle preset (25%) stays at initial pace with pixel-exact output")
+}

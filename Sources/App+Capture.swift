@@ -414,6 +414,24 @@ extension App {
         return true
     }
 
+    private static func formatAutoStepLog(
+        tier: String,
+        outcome: String,
+        metrics: StableSnapshotMetrics,
+        stitchMs: Double,
+        activeStepMs: Double?,
+        padMs: Double
+    ) -> String {
+        let renderStr = metrics.renderMs.map { String(format: "%.1f", $0) } ?? "-"
+        let postLastStr = metrics.postLastFrameWaitMs.map { String(format: "%.1f", $0) } ?? "-"
+        let activeStr = activeStepMs.map { String(format: "%.1f", $0) } ?? "-"
+        return String(
+            format: "auto step tier=%@ out=%@ new=%d render=%@ms settle=%.1fms postLast=%@ms polls=%d stitch=%.1fms active=%@ms pad=%.1fms",
+            tier, outcome, metrics.receivedNewFrame ? 1 : 0, renderStr, metrics.settleMs,
+            postLastStr, metrics.pollAttempts, stitchMs, activeStr, padMs
+        )
+    }
+
     /// 每次截图只创建一个会话；所有退出路径最终释放采集流并恢复菜单。
     func begin() {
         clearSealedSegments()
@@ -421,8 +439,9 @@ extension App {
         lastCaptureSaved = false
         discardPending = false
         sessionAutomatic = automatic
+        let legacyPace = UserDefaults.standard.bool(forKey: AutoScrollPacer.legacyPaceDefaultsKey)
         phase = .capturing; stopReason = ""
-        Log.write("begin mode=\(sessionAutomatic ? "auto" : "manual") fps=\(frameRate) fraction=\(scrollFraction) crop=\(captureCrop)")
+        Log.write("begin mode=\(sessionAutomatic ? "auto" : "manual") fps=\(frameRate) fraction=\(scrollFraction) legacyPace=\(legacyPace) crop=\(captureCrop)")
         paceControl?.isEnabled = false
         buildStatusMenu()
         showHUD()
@@ -442,15 +461,18 @@ extension App {
                 try Task.checkCancellation()
                 try await Task.sleep(nanoseconds: sessionAutomatic ? 200_000_000 : 30_000_000)
                 var unchanged = 0, failures = 0, unstable = 0
-                var pacer = AutoScrollPacer(scrollFraction: scrollFraction)
+                var pacer = AutoScrollPacer(scrollFraction: scrollFraction, legacyPace: legacyPace)
                 var isPaused = false
-                let started = Date()
+                let startedNs = DispatchTime.now().uptimeNanoseconds
                 while !Task.isCancelled && (capturing || (stopping && !sessionAutomatic)) {
                     if capturing, let targetApp, NSWorkspace.shared.frontmostApplication?.processIdentifier != targetApp.processIdentifier {
                         // 切走目标应用时注销停止热键，让 Esc 在前台应用里恢复正常功能；200ms 轮询实现切回即续。
                         unregisterStopHotkeys()
                         if !isPaused {
                             isPaused = true
+                            pacer.scrollSentNs = nil
+                            pacer.seqBeforeScroll = nil
+                            pacer.recordNonForwardStep()
                             updateHUDModeAppearance(paused: true)
                             setStatus("已暂停 · 返回目标窗口继续")
                         }
@@ -462,19 +484,20 @@ extension App {
                         updateHUDModeAppearance(paused: false)
                     }
                     if capturing { registerStopHotkeys() }
-                    // 自动模式的稳定快照已带采样像素；手动模式仍在 detached 里现算。
+                    // 自动模式的稳定快照已带采样像素与单调时钟指标；手动模式仍在 detached 里现算。
                     var sampledData: [UInt8]?
+                    var snapshotMetrics: StableSnapshotMetrics?
                     let sampledImage: CGImage?
                     if sessionAutomatic {
-                        let hit = try await session.stableSnapshot(after: pacer.seqBeforeScroll)
+                        let hit = try await session.stableSnapshot(after: pacer.seqBeforeScroll, scrollSentNs: pacer.scrollSentNs)
                         guard sessionAutomatic else { continue }
-                        sampledImage = hit?.image; sampledData = hit?.data
+                        sampledImage = hit?.image; sampledData = hit?.data; snapshotMetrics = hit?.metrics
                     } else {
                         sampledImage = try session.nextSnapshot()
                     }
                     guard let image = sampledImage else {
                         if stopping { break }
-                        if stitchSession.isEmpty && Date().timeIntervalSince(started) > 12 {
+                        if stitchSession.isEmpty && DispatchTime.now().uptimeNanoseconds &- startedNs > 12_000_000_000 {
                             stopReason = "采集已启动但未收到画面，已停止"; finish(); break
                         }
                         if sessionAutomatic {
@@ -498,13 +521,20 @@ extension App {
                     }
                     unstable = 0
                     try Task.checkCancellation()
+                    let stitchStartNs = DispatchTime.now().uptimeNanoseconds
                     let (data, analysis) = await analyzeCaptureFrame(
                         image: image, preSampledData: sampledData, allowAnchorRecovery: !sessionAutomatic
                     )
                     try Task.checkCancellation()
                     let wasRecovering = pacer.recovery.attempts > 0
                     let outcome: StitchSession.StepOutcome
+                    var usedPeriodicOverride = false
                     if let analysis {
+                        // 同一次发轮继续取稳定帧，保留原始发轮时间，不刷新尾帧、不计触底、也不再发轮。
+                        if sessionAutomatic, let snapshotMetrics,
+                           snapshotMetrics.needsScrollRecheck(shift: analysis.peeledShift) {
+                            continue
+                        }
                         for (delta, before) in analysis.peelSteps {
                             Log.write("peeled repeated period \(delta): shift \(before) -> \(before - delta)")
                         }
@@ -512,6 +542,7 @@ extension App {
                         if sessionAutomatic, let f = analysis.forward, let r = analysis.reverse, f > 0, r > 0,
                            pacer.canResolvePeriodicForward(matched: f, reverse: r, viewportHeight: image.height) != nil {
                             overrideForward = f
+                            usedPeriodicOverride = true
                         }
                         let planned = overrideForward ?? ((analysis.reverse ?? 0) == 0 ? analysis.peeledShift : nil)
                         if let shift = planned, shift > 0, !trySealSegmentIfNeeded(nextShift: shift, width: image.width) {
@@ -520,6 +551,13 @@ extension App {
                         }
                         if sessionAutomatic, let r = analysis.rollbackDistance, r < 12 {
                             // 自动触底微回弹不裁图。用户主动上滚时监听器已切换至手动。
+                            pacer.recordNonForwardStep()
+                            let microEndNs = DispatchTime.now().uptimeNanoseconds
+                            if let metrics = snapshotMetrics {
+                                let stitchMs = Double(microEndNs &- stitchStartNs) / 1_000_000.0
+                                let activeMs = pacer.scrollSentNs.map { microEndNs >= $0 ? Double(microEndNs - $0) / 1_000_000.0 : 0 }
+                                Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: "microRev(\(r))", metrics: metrics, stitchMs: stitchMs, activeStepMs: activeMs, padMs: 0))
+                            }
                             unchanged += 1
                             if unchanged >= (stitcher.partCount > 1 ? 5 : 6) {
                                 stopReason = "已滚到底部，自动结束"
@@ -537,22 +575,33 @@ extension App {
                         stitchSession.start(with: image, data: data)
                         outcome = .started
                     }
+                    let stitchEndNs = DispatchTime.now().uptimeNanoseconds
+                    let stitchMs = Double(stitchEndNs &- stitchStartNs) / 1_000_000.0
+                    let activeStepMs = pacer.scrollSentNs.map { stitchEndNs >= $0 ? Double(stitchEndNs - $0) / 1_000_000.0 : 0 }
+                    var outcomeTag = "other"
 
                     switch outcome {
                     case .started:
+                        outcomeTag = "started"
                         Log.write("first frame \(image.width)x\(image.height)")
                     case .appended(let d, let top, let bottom):
+                        outcomeTag = "append(\(d))"
                         Log.write("append d=\(d) top=\(top) overlay=\(bottom) total=\(overallTotalHeight)")
                         if sessionAutomatic {
                             pacer.calibrateAfterForwardStep(
                                 shift: d, viewportHeight: image.height,
                                 topInset: stitcher.topInset, bottomInset: stitcher.bottomInset,
                                 topOverlay: top, bottomOverlay: bottom,
-                                userFraction: scrollFraction, wasRecovering: wasRecovering
+                                userFraction: scrollFraction, wasRecovering: wasRecovering,
+                                receivedNewFrame: snapshotMetrics?.receivedNewFrame ?? true,
+                                unambiguousForward: !usedPeriodicOverride,
+                                activeStepMs: activeStepMs,
+                                pollAttempts: snapshotMetrics?.pollAttempts
                             )
                         }
                         unchanged = 0
                     case .rolledBack(let applied, _, let viaAnchor):
+                        outcomeTag = "rewind(\(applied))"
                         Log.write("rewind r=\(applied) viaAnchor=\(viaAnchor) total=\(overallTotalHeight)")
                         unchanged = 0
                         if sessionAutomatic { pacer.slowDownForRecovery() }
@@ -560,12 +609,20 @@ extension App {
                         failures = 0
                         updateCaptureBorderWarning(nil)
                         setStatus("已回到起点 · 下滚继续 · Esc 完成")
-                        if sessionAutomatic { switchToManualDuringCapture() }
+                        if sessionAutomatic {
+                            pacer.recordNonForwardStep()
+                            switchToManualDuringCapture()
+                        }
                         continue
                     case .refreshedTail:
+                        outcomeTag = "unchanged"
                         cachedStitchedImage = nil
+                        if sessionAutomatic { pacer.recordNonForwardStep() }
                         unchanged = wasRecovering ? 0 : unchanged + 1
                         if sessionAutomatic && unchanged >= (stitcher.partCount > 1 ? 5 : 6) {
+                            if let metrics = snapshotMetrics {
+                                Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: outcomeTag, metrics: metrics, stitchMs: stitchMs, activeStepMs: activeStepMs, padMs: 0))
+                            }
                             stopReason = stitcher.partCount > 1 ? "已滚到底部，自动结束" : "区域未发生滚动，请确认选中的是可滚动内容"
                             finish(); break
                         }
@@ -584,11 +641,16 @@ extension App {
                             }
                             continue
                         }
+                        pacer.recordNonForwardStep()
+                        if let metrics = snapshotMetrics {
+                            Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: "\(outcome)", metrics: metrics, stitchMs: stitchMs, activeStepMs: activeStepMs, padMs: 0))
+                        }
                         if failures >= 2, let fraction = pacer.recovery.backtrackFraction() {
                             pacer.slowDownForRecovery()
                             updateCaptureBorderWarning("自动回退重试中…")
                             setStatus("自动回退重试 · Esc 完成")
                             let backStep = pacer.recovery.attempts == 1 ? fraction : min(0.35, fraction * 2)
+                            pacer.scrollSentNs = nil
                             scrollDown(fraction: -backStep)
                             failures = 0
                             try await Task.sleep(nanoseconds: 600_000_000)
@@ -610,13 +672,19 @@ extension App {
                     updateCaptureProgress()
                     setStatus(sessionAutomatic ? "自动滚动中 · 上滚转手动 · Esc 完成" : "下滚继续 · 上滚缩短 · Esc 完成")
                     guard sessionAutomatic else { continue }
-                    if let last = pacer.lastScrollTime {
-                        let delay = pacer.minInterval - Date().timeIntervalSince(last)
-                        if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+                    let padNs = pacer.remainingIntervalNs()
+                    if let metrics = snapshotMetrics {
+                        Log.write(Self.formatAutoStepLog(
+                            tier: pacer.tier.label, outcome: outcomeTag, metrics: metrics,
+                            stitchMs: stitchMs, activeStepMs: activeStepMs,
+                            padMs: Double(padNs) / 1_000_000.0
+                        ))
                     }
+                    if padNs > 0 { try await Task.sleep(nanoseconds: padNs) }
                     guard sessionAutomatic else { continue }
-                    pacer.seqBeforeScroll = session.currentFrameSequence()
-                    pacer.lastScrollTime = Date()
+                    let dispatch = session.markScrollDispatch()
+                    pacer.seqBeforeScroll = dispatch.seq
+                    pacer.scrollSentNs = dispatch.sentNs
                     let step = pacer.nextStepFraction()
                     pacer.lastSentFraction = step
                     scrollDown(fraction: step)

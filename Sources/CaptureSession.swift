@@ -2,6 +2,27 @@ import Cocoa
 import ScreenCaptureKit
 import CoreImage
 
+/// 自动模式单步稳定快照的单调时钟分段指标（仅记录时间与计数，不保留画面内容）。
+struct StableSnapshotMetrics: Equatable {
+    let receivedNewFrame: Bool
+    let withinScrollGrace: Bool
+    /// 从发轮到首个新帧到达的耗时（ms）；无新帧或无发轮基准时为 nil。
+    let renderMs: Double?
+    /// 从首个新帧到达（或进入判稳）到判稳完成的耗时（ms）。
+    let settleMs: Double
+    /// 判稳完成时刻距最近一次新帧到达的间隔（ms），用于量化轮询空等损耗。
+    let postLastFrameWaitMs: Double?
+    /// 本次判稳执行的轮询次数。
+    let pollAttempts: Int
+    /// 判稳完成时的单调时钟时间戳（ns）。
+    let settledAtNs: UInt64
+
+    /// 光标或浮层重绘也会产生新帧。只有正文位移为零时才复查，正常前进无需等满宽限期。
+    func needsScrollRecheck(shift: Int?) -> Bool {
+        withinScrollGrace && shift == 0
+    }
+}
+
 // One ScreenCaptureKit session per long screenshot; callbacks never request permission.
 final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // 回调在专用队列运行；与主线程共享的帧、错误和缓存均需持锁访问。
@@ -10,6 +31,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private var latestBuffer: CVPixelBuffer?
     private var latestFrameSeq: UInt64 = 0
+    private var latestFrameUptimeNs: UInt64 = 0
+    private var watchedAfterSeq: UInt64?
+    private var firstFrameAfterWatchNs: UInt64?
     private var materializedSeq: UInt64 = 0
     private var latestImage: CGImage?
     private var pending: [(sequence: UInt64, image: CGImage)] = []
@@ -76,6 +100,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
             latestBuffer = nil
             idleBuffer = nil
             latestImage = nil
+            latestFrameUptimeNs = 0
+            watchedAfterSeq = nil
+            firstFrameAfterWatchNs = nil
             pending.removeAll()
             pendingBytes = 0
             lastManualFingerprint = nil
@@ -260,16 +287,18 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return context.createCGImage(input, from: targetRect, format: .RGBA8, colorSpace: colorSpace)
     }
 
-    private func latestFrameHandle() throws -> (buffer: CVPixelBuffer?, image: CGImage?, seq: UInt64)? {
+    private func latestFrameHandle() throws -> (buffer: CVPixelBuffer?, image: CGImage?, seq: UInt64, frameUptimeNs: UInt64, firstNewFrameNs: UInt64?)? {
         lock.lock()
         defer { lock.unlock() }
         if let failure { throw failure }
         let seq = latestFrameSeq
+        let frameUptimeNs = latestFrameUptimeNs
+        let firstNewNs = firstFrameAfterWatchNs
         if let cached = latestImage, materializedSeq == seq {
-            return (nil, cached, seq)
+            return (nil, cached, seq, frameUptimeNs, firstNewNs)
         }
         guard let buf = latestBuffer else { return nil }
-        return (buf, nil, seq)
+        return (buf, nil, seq, frameUptimeNs, firstNewNs)
     }
 
     private func materializeIfNeeded(buffer: CVPixelBuffer?, image: CGImage?, seq: UInt64) -> CGImage? {
@@ -298,34 +327,87 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         lock.lock(); defer { lock.unlock() }
         return latestFrameSeq
     }
-    // 命中帧的采样像素一并返回，采集循环不必为位移计算再采一次。
+
+    /// 滚轮事件发前调用：锁定当前帧序号并返回单调时钟发轮时间戳，用于准确记录滚后首个新帧到达延迟。
+    func markScrollDispatch(at nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> (seq: UInt64, sentNs: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let seq = latestFrameSeq
+        watchedAfterSeq = seq
+        firstFrameAfterWatchNs = nil
+        return (seq, nowNs)
+    }
+
+    // 命中帧的采样像素与分段耗时一并返回，采集循环不必为位移计算再采一次。
     // 稳定检测期间直接从 CVPixelBuffer 抽 96 列采样，零 CGImage 分配，仅在确认稳定时材质化一次。
-    // 若传入 afterSequence（滚动前的帧序号），在尚未收到任何新渲染帧前会先多宽限几轮（~150ms），
-    // 避免目标 App 偶发渲染卡顿被误判成“滚到底了”。
-    func stableSnapshot(after afterSequence: UInt64? = nil) async throws -> (image: CGImage, data: [UInt8])? {
+    // 若传入 afterSequence（滚动前的帧序号），在尚未收到任何新渲染帧前会先宽限一段渲染窗口：
+    // 传入 scrollSentNs 时以发轮时刻为基准（默认 230ms，对应旧 80ms 等待 + 150ms 宽限），
+    // 确保缩短滚后等待后不会压缩无新帧宽限或误判到底；未传时沿用 5 轮轮询。
+    func stableSnapshot(
+        after afterSequence: UInt64? = nil,
+        scrollSentNs: UInt64? = nil,
+        noFrameGraceNs: UInt64 = 230_000_000,
+        pollIntervalNs: UInt64 = 30_000_000
+    ) async throws -> (image: CGImage, data: [UInt8], metrics: StableSnapshotMetrics)? {
         var prior: [UInt8]?
         var priorSeq: UInt64 = 0
         var consecutive = 0
-        // 30ms 细粒度轮询：静止画面 2 轮（~60ms）即放行，比旧 50ms 轮询更快响应停稳，
-        // 同时保持总超时 ~960ms 与首帧渲染宽限 150ms 不变。
+        let enteredNs = DispatchTime.now().uptimeNanoseconds
+        // 30ms 细粒度轮询：静止画面 2 轮（~60ms）即放行；总上限 32 轮（~960ms）。
         for attempt in 0..<32 {
             try Task.checkCancellation()
             if buffersFrames { return nil } // 用户已接管，改由手动队列按顺序处理
             if let handle = try latestFrameHandle() {
-                // 若滚动后尚未收到新帧，前 5 轮（~150ms）继续等待渲染，不急着把旧帧当静止返回。
-                if let after = afterSequence, handle.seq == after, attempt < 5 {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                // 若滚动后尚未收到新帧，在宽限窗口内继续等待渲染，不急着把旧帧当静止返回。
+                let withinScrollGrace = scrollSentNs.map { nowNs < $0 &+ noFrameGraceNs }
+                if let after = afterSequence, handle.seq == after,
+                   withinScrollGrace ?? (attempt < 5) {
                     prior = nil
                     priorSeq = 0
                     consecutive = 0
-                    try await Task.sleep(nanoseconds: 30_000_000)
+                    try await Task.sleep(nanoseconds: pollIntervalNs)
                     continue
+                }
+                func makeMetrics(settledAtNs: UInt64) -> StableSnapshotMetrics {
+                    let receivedNew = afterSequence.map { handle.seq != $0 } ?? true
+                    let firstNs: UInt64?
+                    if receivedNew, afterSequence != nil {
+                        firstNs = handle.firstNewFrameNs ?? (handle.frameUptimeNs > 0 ? handle.frameUptimeNs : nil)
+                    } else {
+                        firstNs = nil
+                    }
+                    let renderMs: Double?
+                    if let sentNs = scrollSentNs, let firstNs {
+                        renderMs = firstNs >= sentNs ? Double(firstNs - sentNs) / 1_000_000.0 : 0
+                    } else {
+                        renderMs = nil
+                    }
+                    let settleStartNs = firstNs ?? enteredNs
+                    let settleMs = settledAtNs >= settleStartNs ? Double(settledAtNs - settleStartNs) / 1_000_000.0 : 0
+                    let postLastWaitMs: Double?
+                    if receivedNew, handle.frameUptimeNs > 0 {
+                        postLastWaitMs = settledAtNs >= handle.frameUptimeNs ? Double(settledAtNs - handle.frameUptimeNs) / 1_000_000.0 : 0
+                    } else {
+                        postLastWaitMs = nil
+                    }
+                    return StableSnapshotMetrics(
+                        receivedNewFrame: receivedNew,
+                        withinScrollGrace: afterSequence != nil && withinScrollGrace == true,
+                        renderMs: renderMs,
+                        settleMs: settleMs,
+                        postLastFrameWaitMs: postLastWaitMs,
+                        pollAttempts: attempt + 1,
+                        settledAtNs: settledAtNs
+                    )
                 }
                 // 若 SCStream 未输出新帧（窗口完全静止无重绘），直接复用上次采样并视作一致。
                 if let existing = prior, handle.seq == priorSeq {
                     consecutive += 1
                     if consecutive >= 2 {
                         if let img = materializeIfNeeded(buffer: handle.buffer, image: handle.image, seq: handle.seq) {
-                            return (img, existing)
+                            let doneNs = DispatchTime.now().uptimeNanoseconds
+                            return (img, existing, makeMetrics(settledAtNs: doneNs))
                         }
                     }
                 } else {
@@ -348,7 +430,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
                         }
                         if consecutive >= 2 {
                             if let img = materializeIfNeeded(buffer: handle.buffer, image: resolvedImage, seq: handle.seq) {
-                                return (img, sampled.data)
+                                let doneNs = DispatchTime.now().uptimeNanoseconds
+                                return (img, sampled.data, makeMetrics(settledAtNs: doneNs))
                             }
                         }
                         prior = sampled.data
@@ -356,7 +439,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 }
             }
-            try await Task.sleep(nanoseconds: 30_000_000)
+            try await Task.sleep(nanoseconds: pollIntervalNs)
         }
         return nil
     }
@@ -373,13 +456,17 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     // 由采集队列串行调用。回归测试可直接送入像素缓冲，无需请求录屏权限。
-    func receiveFrame(_ buffer: CVPixelBuffer) {
+    func receiveFrame(_ buffer: CVPixelBuffer, at nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         lock.lock()
         let needBuffer = buffering
         if !needBuffer {
             // 自动模式：仅零拷贝更新最新 CVPixelBuffer，避免未消费帧白白做 GPU→CPU 读回。
             latestBuffer = buffer
             latestFrameSeq &+= 1
+            latestFrameUptimeNs = nowNs
+            if let watched = watchedAfterSeq, latestFrameSeq != watched, firstFrameAfterWatchNs == nil {
+                firstFrameAfterWatchNs = nowNs
+            }
             lock.unlock()
             return
         }
@@ -402,6 +489,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let image = materialize(buffer) else { return }
         lock.lock()
         latestFrameSeq &+= 1
+        latestFrameUptimeNs = nowNs
         latestImage = image
         materializedSeq = latestFrameSeq
         latestBuffer = nil
