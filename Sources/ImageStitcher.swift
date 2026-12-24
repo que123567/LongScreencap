@@ -1532,9 +1532,15 @@ func findBlankSplitRow(in parts: [CGImage], committedHeight: Int, maxSearchFromB
 }
 
 // Convert desktop coordinates into the target window's capture coordinates.
-func windowCrop(selection: CGRect, window: CGRect) -> CGRect? {
-    guard window.contains(selection), selection.width > 0, selection.height > 0 else { return nil }
-    return selection.offsetBy(dx: -window.minX, dy: -window.minY)
+// edgeTolerance 与框选 UI 越界容差对齐，允许贴边误差向窗口内收敛而不误拒合法选区。
+func windowCrop(selection: CGRect, window: CGRect, edgeTolerance: CGFloat = 0) -> CGRect? {
+    guard selection.width > 0, selection.height > 0 else { return nil }
+    let tol = max(0, edgeTolerance)
+    let allowed = tol > 0 ? window.insetBy(dx: -tol, dy: -tol) : window
+    guard allowed.contains(selection) else { return nil }
+    let clamped = tol > 0 ? selection.intersection(window) : selection
+    guard !clamped.isNull, clamped.width > 0, clamped.height > 0 else { return nil }
+    return clamped.offsetBy(dx: -window.minX, dy: -window.minY)
 }
 
 // Round both edges once; window capture itself is never scaled to a fractional crop.

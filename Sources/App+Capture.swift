@@ -119,6 +119,7 @@ extension App {
     @objc func selectArea() {
         guard !capturing && !selecting && !stopping else { return }
         dismissPermissionGuide()
+        pendingPermissionSelection = nil
         if hasUnsavedCapture {
             // 有未保存截图时先切回预览，避免关窗后再按 ⌘⇧9 静默覆盖。
             showPreview()
@@ -168,31 +169,31 @@ extension App {
         let view = SelectionView(frame:NSRect(origin:.zero,size:screen.frame.size))
         view.windowGuides = visibleWindowGuides(for: screen)
         view.initialAutomatic = automatic
-        view.onModeChanged = { [weak self] isAuto in
-            guard let self else { return }
-            self.automatic = isAuto
-            UserDefaults.standard.set(!isAuto, forKey: "manualScrolling")
-            self.buildStatusMenu()
-        }
         overlay.contentView = view
-        view.done = { [weak self] rect in
+        view.done = { [weak self, weak view] rect in
             guard let self else { return }
+            let chosenAutomatic = view?.initialAutomatic ?? self.automatic
             self.overlays.forEach { $0.orderOut(nil) }; self.overlays.removeAll(); self.phase = .idle
             guard let rect else { self.show(); return }
-            // 用户在框选浮动条里切回自动模式时再次确认辅助功能权限
-            if self.automatic && !AXIsProcessTrusted() {
+            // 用户在框选浮动条里切回自动模式时再次确认辅助功能权限，缺权限时保留已确认选区。
+            if chosenAutomatic && !AXIsProcessTrusted() {
+                if let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
+                    self.pendingPermissionSelection = (screenID, rect)
+                }
                 self.showPermissionGuide(.accessibility)
                 self.show()
                 return
             }
+            self.pendingPermissionSelection = nil
             self.phase = .selecting
-            self.startCapture(on: screen, localRect: rect)
+            self.startCapture(on: screen, localRect: rect, automatic: chosenAutomatic)
         }
         overlays.append(overlay); NSApp.activate(ignoringOtherApps:true)
         overlay.makeKeyAndOrderFront(nil); overlay.makeFirstResponder(view)
     }
 
-    private func startCapture(on screen: NSScreen, localRect rect: NSRect) {
+    func startCapture(on screen: NSScreen, localRect rect: NSRect, automatic useAutomatic: Bool? = nil) {
+        let runAutomatic = useAutomatic ?? self.automatic
         self.captureScreenFrame = screen.frame
         self.captureSelectionScreenRect = NSRect(x: screen.frame.minX + rect.minX, y: screen.frame.minY + rect.minY, width: rect.width, height: rect.height)
         let cfg = SCStreamConfiguration()
@@ -212,7 +213,7 @@ extension App {
                 AXUIElementGetPid(element, &pid)
             }
             self.targetApp = pid > 0 && pid != ProcessInfo.processInfo.processIdentifier ? NSRunningApplication(processIdentifier: pid) : nil
-            guard !self.automatic || self.targetApp != nil else {
+            guard !runAutomatic || self.targetApp != nil else {
                 let msg = "无法确定滚动目标，请框选其他应用的内容区域"
                 self.setStatus(msg); self.showToast(msg, symbol: "exclamationmark.triangle"); self.show(); return
             }
@@ -234,8 +235,9 @@ extension App {
                     $0.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier &&
                     (self.targetApp == nil || $0.owningApplication?.processID == self.targetApp?.processIdentifier)
                 }
-                guard let targetWindow = candidates.first(where: { windowCrop(selection: selection, window: $0.frame) != nil }),
-                      let crop = windowCrop(selection: selection, window: targetWindow.frame) else {
+                let tol = SelectionView.windowEdgeTolerance
+                guard let targetWindow = candidates.first(where: { windowCrop(selection: selection, window: $0.frame, edgeTolerance: tol) != nil }),
+                      let crop = windowCrop(selection: selection, window: targetWindow.frame, edgeTolerance: tol) else {
                     let msg = "请在同一个目标窗口内部框选滚动正文"
                     self.setStatus(msg); self.showToast(msg, symbol: "macwindow.badge.plus")
                     self.show(); return
@@ -252,7 +254,7 @@ extension App {
                 cfg.height = Int((targetWindow.frame.height * screen.backingScaleFactor).rounded())
                 cfg.ignoreShadowsSingleWindow = true
                 self.filter = SCContentFilter(desktopIndependentWindow: targetWindow)
-                self.begin()
+                self.begin(automatic: runAutomatic)
             } catch {
                 self.hideHUD()
                 self.setStatus("无法采集屏幕：\(error.localizedDescription)。请检查屏幕录制权限；不会自动重新申请。")
@@ -433,13 +435,14 @@ extension App {
     }
 
     /// 每次截图只创建一个会话；所有退出路径最终释放采集流并恢复菜单。
-    func begin() {
+    func begin(automatic useAutomatic: Bool? = nil) {
+        pendingPermissionSelection = nil
         clearSealedSegments()
         stitchSession.reset(); cachedStitchedImage = nil
         segmentEdits.removeAll()
         lastCaptureSaved = false
         discardPending = false
-        sessionAutomatic = automatic
+        sessionAutomatic = useAutomatic ?? automatic
         let legacyPace = UserDefaults.standard.bool(forKey: AutoScrollPacer.legacyPaceDefaultsKey)
         phase = .capturing; stopReason = ""
         Log.write("begin mode=\(sessionAutomatic ? "auto" : "manual") fps=\(frameRate) fraction=\(scrollFraction) legacyPace=\(legacyPace) crop=\(captureCrop)")

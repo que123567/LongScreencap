@@ -63,6 +63,8 @@ struct SegmentEdits: Equatable, Sendable {
     var captureSelectionScreenRect = NSRect.zero
     var lastSelectionRect: NSRect?
     var lastSelectionScreenID: CGDirectDisplayID?
+    // 框选确认后若因缺辅助功能权限弹出引导，暂存选区供“改用手动开始”直接沿用。
+    var pendingPermissionSelection: (screenID: CGDirectDisplayID, localRect: NSRect)?
     var frameRate = 60
     var exportFormat: ExportFormat = .jpeg
     var paceContainerView: NSView?

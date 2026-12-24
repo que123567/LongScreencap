@@ -12,6 +12,9 @@ final class SelectionWindow: NSWindow {
 }
 
 final class SelectionView: NSView {
+    /// 与 windowCrop 共用的贴边容差（pt），避免 UI 判合法却在启动采集时因 1~2pt 误差被拒。
+    static let windowEdgeTolerance: CGFloat = 2.5
+
     private enum DragMode {
         case none, draw, move
         case resizeN, resizeS, resizeW, resizeE
@@ -62,7 +65,7 @@ final class SelectionView: NSView {
 
     private var isOutOfBounds: Bool {
         guard !selection.isEmpty, let target = activeTargetWindow else { return false }
-        let tol: CGFloat = 2.5
+        let tol = Self.windowEdgeTolerance
         return selection.minX < target.rect.minX - tol ||
             selection.minY < target.rect.minY - tol ||
             selection.maxX > target.rect.maxX + tol ||

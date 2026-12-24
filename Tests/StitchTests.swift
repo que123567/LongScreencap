@@ -2316,3 +2316,22 @@ do {
     }
     assert(sem.wait(timeout: .now() + 5) == .success, "Timeout test deadlocked")
 }
+
+// MARK: - P1-1 回归测试：windowCrop 贴边容差收敛与越界拒绝
+do {
+    let win = CGRect(x: 100, y: 200, width: 800, height: 600)
+    // 2.0pt 越界在 2.5pt 容差内应被收敛到窗口内部，且默认容差 0 仍严格拒绝
+    let slightOvershoot = CGRect(x: 98, y: 198, width: 804, height: 604)
+    assert(windowCrop(selection: slightOvershoot, window: win) == nil, "Default zero tolerance must reject overshoot")
+    assert(windowCrop(selection: slightOvershoot, window: win, edgeTolerance: 2.5) == CGRect(x: 0, y: 0, width: 800, height: 600),
+           "2.0pt overshoot within 2.5pt tolerance must clamp cleanly into window")
+
+    // 刚好 2.5pt 贴边容差边界应被接受并收敛
+    let exactBoundary = CGRect(x: 97.5, y: 210, width: 400, height: 300)
+    assert(windowCrop(selection: exactBoundary, window: win, edgeTolerance: 2.5) == CGRect(x: 0, y: 10, width: 397.5, height: 300))
+
+    // 超过 2.5pt 越界必须拒绝
+    let overLimit = CGRect(x: 97.4, y: 210, width: 400, height: 300)
+    assert(windowCrop(selection: overLimit, window: win, edgeTolerance: 2.5) == nil, "Overshoot beyond 2.5pt must be rejected")
+    print("PASS: windowCrop edgeTolerance clamps within 2.5pt and rejects beyond tolerance")
+}

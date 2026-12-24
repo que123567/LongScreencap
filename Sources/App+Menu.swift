@@ -129,6 +129,17 @@ extension App {
 
     @objc func permissionGuideUseManual() {
         dismissPermissionGuide()
+        if let pending = pendingPermissionSelection {
+            pendingPermissionSelection = nil
+            if let screen = NSScreen.screens.first(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == pending.screenID
+            }) {
+                showToast("已改用手动滚动，沿用刚才选区开始截图", symbol: "hand.draw")
+                phase = .selecting
+                startCapture(on: screen, localRect: pending.localRect, automatic: false)
+                return
+            }
+        }
         automatic = false
         UserDefaults.standard.set(true, forKey: "manualScrolling")
         buildStatusMenu()
