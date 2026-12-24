@@ -21,6 +21,7 @@ private var previewToolbarDelegate: PreviewToolbarDelegate?
 private var previewLoadToken: UInt64 = 0
 private var previewLoadedSegmentIndex: Int?
 private var previewLoadingSegment = false
+private var previewActiveSaveCount = 0
 private var previewTempDragURL: URL?
 private var previewTempDragVersion: UInt64 = 0
 private var previewTempDragCachedVersion: UInt64 = 0
@@ -1141,7 +1142,7 @@ extension App: NSWindowDelegate {
 
         previewZoom = .fitWidth
         previewZoomControl?.selectedSegment = 0
-        previewSaveButton?.isEnabled = true
+        previewSaveButton?.isEnabled = (previewActiveSaveCount == 0)
         previewCopyButton?.isEnabled = true
         previewTrimButton?.state = .off
         previewMosaicButton?.state = .off
@@ -1440,7 +1441,8 @@ extension App: NSWindowDelegate {
         previewTempDragVersion &+= 1
         let version = previewTempDragVersion
         previewTempDragTask?.cancel()
-        guard let base = previewCanvas?.cgImage else { return }
+        guard !previewLoadingSegment, previewLoadedSegmentIndex == currentSegmentIndex,
+              let base = previewCanvas?.cgImage else { return }
         let topR = previewCanvas?.topTrimRatio ?? 0
         let botR = previewCanvas?.bottomTrimRatio ?? 0
         let mos = previewCanvas?.mosaicRects ?? []
@@ -1631,6 +1633,7 @@ extension App: NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             guard panel.runModal() == .OK, let url = panel.url else { setStatus("截图已保留，可从菜单再次保存。"); return }
             let chosenFormat = accessory.format
+            previewActiveSaveCount += 1
             previewSaveButton?.isEnabled = false
             setStatus("正在保存 \(chosenFormat.shortLabel)…")
             Task.detached(priority: .userInitiated) {
@@ -1639,7 +1642,8 @@ extension App: NSWindowDelegate {
                     : renderEditedImage(baseImage, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos)
                 let ok = finalImg.map { encodeImage($0, format: chosenFormat, to: url) } ?? false
                 await MainActor.run {
-                    previewSaveButton?.isEnabled = true
+                    previewActiveSaveCount = max(0, previewActiveSaveCount - 1)
+                    previewSaveButton?.isEnabled = (previewActiveSaveCount == 0)
                     if ok, let finalImg {
                         Log.write("saved \(finalImg.width)x\(finalImg.height) \(chosenFormat.shortLabel) to \(url.lastPathComponent)")
                         if shouldMarkSaved(saveToken: saveToken, currentToken: self.captureSaveToken) {
@@ -1689,11 +1693,12 @@ extension App: NSWindowDelegate {
         if chosenFormat == .pdf {
             let expectedCount = sealedSnapshot.count + (tailImage == nil ? 0 : 1)
             guard expectedCount == count else {
-                previewSaveButton?.isEnabled = true
+                previewSaveButton?.isEnabled = (previewActiveSaveCount == 0)
                 self.setStatus("尾段合成失败，PDF 导出已中止，截图仍保留。")
                 self.showToast("尾段合成失败，PDF 导出已中止", symbol: "exclamationmark.triangle")
                 return
             }
+            previewActiveSaveCount += 1
             setStatus("正在导出多页 PDF…")
             Task.detached(priority: .userInitiated) {
                 let ok = encodeMultiPagePDFStreaming(segmentCount: expectedCount, to: baseURL) { idx in
@@ -1715,7 +1720,8 @@ extension App: NSWindowDelegate {
                         : renderEditedImage(rawImg, topTrimRatio: segEdit.topTrimRatio, bottomTrimRatio: segEdit.bottomTrimRatio, mosaicRects: segEdit.mosaicRects)
                 }
                 await MainActor.run {
-                    previewSaveButton?.isEnabled = true
+                    previewActiveSaveCount = max(0, previewActiveSaveCount - 1)
+                    previewSaveButton?.isEnabled = (previewActiveSaveCount == 0)
                     if ok {
                         if shouldMarkSaved(saveToken: saveToken, currentToken: self.captureSaveToken) {
                             self.lastCaptureSaved = true
@@ -1750,11 +1756,12 @@ extension App: NSWindowDelegate {
             alert.addButton(withTitle: "覆盖保存")
             alert.addButton(withTitle: "取消")
             guard alert.runModal() == .alertFirstButtonReturn else {
-                previewSaveButton?.isEnabled = true
+                previewSaveButton?.isEnabled = (previewActiveSaveCount == 0)
                 setStatus("已取消保存，现有文件未被覆盖。")
                 return
             }
         }
+        previewActiveSaveCount += 1
         setStatus("正在保存 \(count) 张分段 \(chosenFormat.shortLabel)…")
 
         Task.detached(priority: .userInitiated) {
@@ -1827,7 +1834,8 @@ extension App: NSWindowDelegate {
             let finalOK = sorted.count == count && sorted.allSatisfy { $0.1 != nil }
             let finalURLs = sorted.compactMap { $0.1 }
             await MainActor.run {
-                previewSaveButton?.isEnabled = true
+                previewActiveSaveCount = max(0, previewActiveSaveCount - 1)
+                previewSaveButton?.isEnabled = (previewActiveSaveCount == 0)
                 if finalOK && !finalURLs.isEmpty {
                     Log.write("saved \(finalURLs.count) segmented \(chosenFormat.shortLabel)s (totalHeight=\(totalH)) to \(dir.path)")
                     if shouldMarkSaved(saveToken: saveToken, currentToken: self.captureSaveToken) {

@@ -134,6 +134,7 @@ extension App: NSMenuDelegate {
 
     @objc func permissionGuideUseManual() {
         dismissPermissionGuide()
+        guard !capturing && !selecting && !stopping else { return }
         if let pending = pendingPermissionSelection {
             pendingPermissionSelection = nil
             if let screen = NSScreen.screens.first(where: {
