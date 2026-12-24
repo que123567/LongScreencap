@@ -445,6 +445,7 @@ extension App {
         clearSealedSegments()
         stitchSession.reset(); cachedStitchedImage = nil
         segmentEdits.removeAll()
+        captureSaveToken &+= 1
         lastCaptureSaved = false
         discardPending = false
         sessionAutomatic = useAutomatic ?? automatic

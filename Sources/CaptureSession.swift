@@ -82,6 +82,26 @@ func canDiscardCapture(capturing: Bool, stopping: Bool, hasCapture: Bool) -> Boo
     !stopping && (capturing || hasCapture)
 }
 
+/// 生成多段导出的目标文件路径列表（`_01`, `_02`, ...）。
+func segmentedExportURLs(baseURL: URL, count: Int, fileExtension: String) -> [URL] {
+    guard count > 0 else { return [] }
+    let dir = baseURL.deletingLastPathComponent()
+    let stem = baseURL.deletingPathExtension().lastPathComponent
+    return (1...count).map { idx in
+        dir.appendingPathComponent(String(format: "%@_%02d.%@", stem, idx, fileExtension))
+    }
+}
+
+/// 筛选出目标路径中已存在于磁盘的冲突文件，避免多段保存绕过系统保存面板静默覆写。
+func existingFileConflicts(for urls: [URL], fileManager: FileManager = .default) -> [URL] {
+    urls.filter { fileManager.fileExists(atPath: $0.path) }
+}
+
+/// 校验后台保存完成回调是否仍对应当前截图与编辑版本，避免迟到回调误把新截图标为已保存。
+func shouldMarkSaved(saveToken: UInt64, currentToken: UInt64) -> Bool {
+    saveToken == currentToken
+}
+
 // One ScreenCaptureKit session per long screenshot; callbacks never request permission.
 final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     // 回调在专用队列运行；与主线程共享的帧、错误和缓存均需持锁访问。

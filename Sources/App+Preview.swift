@@ -1171,6 +1171,7 @@ extension App: NSWindowDelegate {
 
     private func handlePreviewEditChanged() {
         syncCurrentSegmentEdits()
+        captureSaveToken &+= 1
         if lastCaptureSaved {
             lastCaptureSaved = false
             updatePreviewSaveButtonTitle()
@@ -1397,6 +1398,7 @@ extension App: NSWindowDelegate {
         clearSealedSegments()
         stitchSession.reset(); cachedStitchedImage = nil; stopReason = ""
         segmentEdits.removeAll()
+        captureSaveToken &+= 1
         lastCaptureSaved = false
         previewLoadToken &+= 1
         previewLoadingSegment = false
@@ -1575,6 +1577,7 @@ extension App: NSWindowDelegate {
         guard hasCapture else { setStatus("没有可保存的截图。"); return }
         syncCurrentSegmentEdits()
         let count = segmentCount
+        let saveToken = captureSaveToken
         let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
         let panel = NSSavePanel()
         let initialFormat = exportFormat
@@ -1639,11 +1642,13 @@ extension App: NSWindowDelegate {
                     previewSaveButton?.isEnabled = true
                     if ok, let finalImg {
                         Log.write("saved \(finalImg.width)x\(finalImg.height) \(chosenFormat.shortLabel) to \(url.lastPathComponent)")
-                        self.lastCaptureSaved = true
-                        self.setStatus("已保存 \(finalImg.width) × \(finalImg.height) \(chosenFormat.shortLabel)")
-                        self.updatePreviewSaveButtonTitle()
-                        self.updatePreviewMetaLabels()
-                        self.buildStatusMenu()
+                        if shouldMarkSaved(saveToken: saveToken, currentToken: self.captureSaveToken) {
+                            self.lastCaptureSaved = true
+                            self.setStatus("已保存 \(finalImg.width) × \(finalImg.height) \(chosenFormat.shortLabel)")
+                            self.updatePreviewSaveButtonTitle()
+                            self.updatePreviewMetaLabels()
+                            self.buildStatusMenu()
+                        }
                         // 保存后不强制销毁预览，允许用户顺手继续复制或拖拽；提供可点击的「在 Finder 中显示」。
                         self.showToast("已保存 \(url.lastPathComponent)", symbol: "checkmark.circle.fill", duration: 4.5, actionTitle: "在 Finder 中显示") {
                             NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -1712,11 +1717,13 @@ extension App: NSWindowDelegate {
                 await MainActor.run {
                     previewSaveButton?.isEnabled = true
                     if ok {
-                        self.lastCaptureSaved = true
-                        self.setStatus("已导出多页 PDF（总高 \(totalH) px）")
-                        self.updatePreviewSaveButtonTitle()
-                        self.updatePreviewMetaLabels()
-                        self.buildStatusMenu()
+                        if shouldMarkSaved(saveToken: saveToken, currentToken: self.captureSaveToken) {
+                            self.lastCaptureSaved = true
+                            self.setStatus("已导出多页 PDF（总高 \(totalH) px）")
+                            self.updatePreviewSaveButtonTitle()
+                            self.updatePreviewMetaLabels()
+                            self.buildStatusMenu()
+                        }
                         self.showToast("已保存 \(baseURL.lastPathComponent)", symbol: "checkmark.circle.fill", duration: 4.5, actionTitle: "在 Finder 中显示") {
                             NSWorkspace.shared.activateFileViewerSelecting([baseURL])
                         }
@@ -1731,7 +1738,23 @@ extension App: NSWindowDelegate {
 
         let ext = chosenFormat.fileExtension
         let dir = baseURL.deletingLastPathComponent()
-        let stem = baseURL.deletingPathExtension().lastPathComponent
+        let destURLs = segmentedExportURLs(baseURL: baseURL, count: count, fileExtension: ext)
+        let conflicts = existingFileConflicts(for: destURLs)
+        if !conflicts.isEmpty {
+            let names = conflicts.prefix(3).map(\.lastPathComponent).joined(separator: "、")
+            let suffix = conflicts.count > 3 ? " 等" : ""
+            let alert = NSAlert()
+            alert.messageText = "目标目录已存在 \(conflicts.count) 个同名分段文件"
+            alert.informativeText = "\(names)\(suffix) 将被覆盖，确定继续保存？"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "覆盖保存")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                previewSaveButton?.isEnabled = true
+                setStatus("已取消保存，现有文件未被覆盖。")
+                return
+            }
+        }
         setStatus("正在保存 \(count) 张分段 \(chosenFormat.shortLabel)…")
 
         Task.detached(priority: .userInitiated) {
@@ -1741,14 +1764,12 @@ extension App: NSWindowDelegate {
             }
             var jobs: [ExportJob] = []
             jobs.reserveCapacity(sealedSnapshot.count + (tailImage == nil ? 0 : 1))
-            for (i, seg) in sealedSnapshot.enumerated() {
-                let dest = dir.appendingPathComponent(String(format: "%@_%02d.%@", stem, i + 1, ext))
-                jobs.append(.sealed(index: i, source: seg.fileURL, dest: dest))
+            for (i, seg) in sealedSnapshot.enumerated() where i < destURLs.count {
+                jobs.append(.sealed(index: i, source: seg.fileURL, dest: destURLs[i]))
             }
-            if let tail = tailImage {
+            if let tail = tailImage, sealedSnapshot.count < destURLs.count {
                 let tailIndex = sealedSnapshot.count
-                let dest = dir.appendingPathComponent(String(format: "%@_%02d.%@", stem, tailIndex + 1, ext))
-                jobs.append(.tail(index: tailIndex, image: tail, dest: dest))
+                jobs.append(.tail(index: tailIndex, image: tail, dest: destURLs[tailIndex]))
             }
 
             let maxConcurrent = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
@@ -1809,11 +1830,13 @@ extension App: NSWindowDelegate {
                 previewSaveButton?.isEnabled = true
                 if finalOK && !finalURLs.isEmpty {
                     Log.write("saved \(finalURLs.count) segmented \(chosenFormat.shortLabel)s (totalHeight=\(totalH)) to \(dir.path)")
-                    self.lastCaptureSaved = true
-                    self.setStatus("已保存 \(finalURLs.count) 张分段 \(chosenFormat.shortLabel)（总高 \(totalH) px）")
-                    self.updatePreviewSaveButtonTitle()
-                    self.updatePreviewMetaLabels()
-                    self.buildStatusMenu()
+                    if shouldMarkSaved(saveToken: saveToken, currentToken: self.captureSaveToken) {
+                        self.lastCaptureSaved = true
+                        self.setStatus("已保存 \(finalURLs.count) 张分段 \(chosenFormat.shortLabel)（总高 \(totalH) px）")
+                        self.updatePreviewSaveButtonTitle()
+                        self.updatePreviewMetaLabels()
+                        self.buildStatusMenu()
+                    }
                     self.showToast("已保存 \(finalURLs.count) 张分段 \(chosenFormat.shortLabel)", symbol: "checkmark.circle.fill", duration: 4.5, actionTitle: "在 Finder 中显示") {
                         NSWorkspace.shared.activateFileViewerSelecting(finalURLs)
                     }

@@ -2375,3 +2375,23 @@ do {
     assert(!canDiscardCapture(capturing: true, stopping: true, hasCapture: true))
     print("PASS: canDiscardCapture blocks discard during stopping phase")
 }
+
+// MARK: - P1-6 回归测试：多段导出冲突检测与保存代次校验
+do {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("longshot-p16-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let base = dir.appendingPathComponent("demo.jpg")
+    let urls = segmentedExportURLs(baseURL: base, count: 3, fileExtension: "jpg")
+    assert(urls.map(\.lastPathComponent) == ["demo_01.jpg", "demo_02.jpg", "demo_03.jpg"])
+    assert(existingFileConflicts(for: urls).isEmpty, "Empty directory must report zero conflicts")
+
+    try! Data([0xFF]).write(to: urls[1])
+    let conflicts = existingFileConflicts(for: urls)
+    assert(conflicts.map(\.lastPathComponent) == ["demo_02.jpg"], "Existing segment file must be detected before overwrite")
+
+    assert(shouldMarkSaved(saveToken: 7, currentToken: 7), "Matching token may mark capture saved")
+    assert(!shouldMarkSaved(saveToken: 7, currentToken: 8), "Stale background save callback must not pollute new capture")
+    print("PASS: segmentedExportURLs/existingFileConflicts and shouldMarkSaved verified")
+}

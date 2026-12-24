@@ -87,6 +87,8 @@ struct SegmentEdits: Equatable, Sendable {
     var captureScreenFrame = NSRect.zero
     var discardPending = false
     var lastCaptureSaved = false
+    // 每次新采集、清空结果或新增预览编辑时递增，用于拦截迟到的后台保存回调污染当前“已保存”状态。
+    var captureSaveToken: UInt64 = 0
     var scrollFraction = 0.50
     // 用户持久化的默认模式；单次截图降级手动只改 sessionAutomatic，不污染后续截图。
     var automatic = true
