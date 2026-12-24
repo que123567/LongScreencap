@@ -245,6 +245,21 @@ extension App {
         hudManualButton?.isHidden = !sessionAutomatic
     }
 
+    /// 进入 .stopping 收尾等待时禁用 HUD 按钮并展示收尾状态，与菜单禁用语义保持一致。
+    func setHUDStoppingAppearance() {
+        if let buttons = hudButtons {
+            for case let button as NSButton in buttons.arrangedSubviews {
+                button.isEnabled = false
+            }
+        }
+        hudModeBadge?.stringValue = "收尾中"
+        hudModeBadge?.textColor = .secondaryLabelColor
+        hudModeBadge?.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
+        if !discardPending {
+            hudStatus?.stringValue = "正在完成写盘与拼图，请稍候…"
+        }
+    }
+
     func showHUD() {
         guard hud == nil else { return }
         let width: CGFloat = 310

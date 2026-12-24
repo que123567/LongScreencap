@@ -2364,3 +2364,14 @@ do {
            "Must NOT hold stop hotkeys outside capturing phase")
     print("PASS: shouldHoldStopHotkeys prevents global Esc hijack when target is nil or inactive")
 }
+
+// MARK: - P1-5 回归测试：.stopping 收尾期间禁止放弃操作
+do {
+    assert(canDiscardCapture(capturing: true, stopping: false, hasCapture: false))
+    assert(canDiscardCapture(capturing: false, stopping: false, hasCapture: true))
+    assert(!canDiscardCapture(capturing: false, stopping: false, hasCapture: false))
+    assert(!canDiscardCapture(capturing: false, stopping: true, hasCapture: true),
+           "Must reject discard while stopping to prevent racing pending segment seals")
+    assert(!canDiscardCapture(capturing: true, stopping: true, hasCapture: true))
+    print("PASS: canDiscardCapture blocks discard during stopping phase")
+}

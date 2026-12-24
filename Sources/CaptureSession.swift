@@ -77,6 +77,11 @@ func shouldHoldStopHotkeys(capturing: Bool, targetPID: pid_t?, frontmostPID: pid
     return targetPID == frontmostPID
 }
 
+/// 判断当前是否允许执行放弃操作：收尾写盘（stopping）期间禁止放弃，避免与后台封存竞态或误清成果。
+func canDiscardCapture(capturing: Bool, stopping: Bool, hasCapture: Bool) -> Bool {
+    !stopping && (capturing || hasCapture)
+}
+
 // One ScreenCaptureKit session per long screenshot; callbacks never request permission.
 final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     // 回调在专用队列运行；与主线程共享的帧、错误和缓存均需持锁访问。

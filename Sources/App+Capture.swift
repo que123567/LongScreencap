@@ -6,7 +6,7 @@ import Carbon
 extension App {
     private static let autoScrollTag: Int64 = 0x4C534352
     @objc func discard() {
-        guard capturing || hasCapture else { return }
+        guard canDiscardCapture(capturing: capturing, stopping: stopping, hasCapture: hasCapture) else { return }
         discardPending = true
         if capturing { stopCapture() } else { clearResult(); setStatus("已放弃当前截图。"); show() }
     }
@@ -15,6 +15,7 @@ extension App {
     func stopCapture() {
         unregisterStopHotkeys()
         phase = .stopping
+        setHUDStoppingAppearance()
         if !sessionAutomatic, !stitchSession.isEmpty, !discardPending {
             // 冻结手动队列，处理完按下 Esc 前已经到达的回滚帧。
             activeSession?.buffersFrames = false
