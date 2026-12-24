@@ -2265,3 +2265,54 @@ do {
     assert(anchorSession.currentOffset == 220)
     print("PASS: automatic recovery mode leverages anchor history when previous frame cannot match")
 }
+
+// MARK: - P0 回归测试：停止超时不挂死与停止后忽略迟到帧
+do {
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        // 1) 未超时的清理应立刻返回 true
+        let fastOK = await awaitWithTimeout(timeoutNs: 1_000_000_000) {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        assert(fastOK, "awaitWithTimeout should return true when operation finishes in time")
+
+        // 2) 忽略取消的挂起操作必须在超时后返回 false，不得阻塞调用方
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        final class HoldBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<Void, Never>?
+            func store(_ c: CheckedContinuation<Void, Never>) { lock.withLock { cont = c } }
+            func resumePending() {
+                let c: CheckedContinuation<Void, Never>? = lock.withLock {
+                    let cur = cont; cont = nil; return cur
+                }
+                c?.resume()
+            }
+        }
+        let hold = HoldBox()
+        let hungOK = await awaitWithTimeout(timeoutNs: 120_000_000) {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                hold.store(c)
+            }
+        }
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+        hold.resumePending()
+        assert(!hungOK, "awaitWithTimeout must return false on hanging operation")
+        assert(elapsedMs < 800, "awaitWithTimeout took too long (\(elapsedMs) ms), likely waited on child task")
+
+        // 3) clearBuffersAndStopReceiving() 后，后续到达的帧不再进入手动缓冲队列
+        let session = CaptureSession()
+        session.buffersFrames = true
+        session.clearBuffersAndStopReceiving()
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nil, &pb)
+        assert(status == kCVReturnSuccess && pb != nil)
+        session.receiveFrame(pb!)
+        let snap = try? session.nextSnapshot()
+        assert(snap == nil, "Stopped CaptureSession must ignore late frames")
+
+        print("PASS: awaitWithTimeout unblocks hanging stop and stopped CaptureSession drops late frames")
+        sem.signal()
+    }
+    assert(sem.wait(timeout: .now() + 5) == .success, "Timeout test deadlocked")
+}

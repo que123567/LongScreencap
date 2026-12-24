@@ -701,12 +701,13 @@ extension App {
                 stopReason = "截取失败（不会自动重试）：\((error as NSError).domain) / \((error as NSError).code) · \(error.localizedDescription)"; finish()
             }
             if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
-            // stopCapture 挂起时不能让 stopping 永久卡住；3 秒超时后强制走清理。
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { await session.stop() }
-                group.addTask { try? await Task.sleep(nanoseconds: 3_000_000_000) }
-                await group.next()
-                group.cancelAll()
+            // stopCapture 挂起时不能让 stopping 永久卡住：在非结构化任务中停止，3 秒超时后立刻放行清理。
+            session.clearBuffersAndStopReceiving()
+            let stoppedInTime = await awaitWithTimeout(timeoutNs: 3_000_000_000) {
+                await session.stop()
+            }
+            if !stoppedInTime {
+                Log.write("capture session stop timed out after 3s; proceeding with cleanup")
             }
             self.activeSession = nil
             self.filter = nil

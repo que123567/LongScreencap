@@ -23,12 +23,50 @@ struct StableSnapshotMetrics: Equatable {
     }
 }
 
+private final class TimeoutContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private let continuation: CheckedContinuation<Bool, Never>
+
+    init(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    func resumeOnce(_ value: Bool) {
+        lock.lock()
+        let shouldResume = !resumed
+        resumed = true
+        lock.unlock()
+        if shouldResume {
+            continuation.resume(returning: value)
+        }
+    }
+}
+
+/// 在非结构化任务中执行可能忽略协作取消的异步清理操作；超过 `timeoutNs` 后立即返回 `false`，
+/// 避免结构化 `withTaskGroup` 在离开作用域时仍隐式等待挂起的子任务而卡死。
+func awaitWithTimeout(timeoutNs: UInt64, operation: @escaping @Sendable () async -> Void) async -> Bool {
+    await withCheckedContinuation { continuation in
+        let gate = TimeoutContinuationGate(continuation)
+        let timerTask = Task.detached {
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            gate.resumeOnce(false)
+        }
+        Task.detached {
+            await operation()
+            timerTask.cancel()
+            gate.resumeOnce(true)
+        }
+    }
+}
+
 // One ScreenCaptureKit session per long screenshot; callbacks never request permission.
-final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
+final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     // 回调在专用队列运行；与主线程共享的帧、错误和缓存均需持锁访问。
     private let lock = NSLock()
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private var stopped = false
     private var latestBuffer: CVPixelBuffer?
     private var latestFrameSeq: UInt64 = 0
     private var latestFrameUptimeNs: UInt64 = 0
@@ -89,14 +127,17 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(frameRate))
         configuration.queueDepth = 5
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        self.stream = stream
+        lock.withLock {
+            self.stopped = false
+            self.stream = stream
+        }
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "long-screenshot.frames"))
         try await stream.startCapture()
     }
-    func stop() async {
-        if let stream { try? await stream.stopCapture() }
-        stream = nil
+    /// 立刻停止接收新帧并释放帧缓冲；即使后续 SCStream.stopCapture() 挂起也不会继续占用缓冲池。
+    func clearBuffersAndStopReceiving() {
         lock.withLock {
+            stopped = true
             latestBuffer = nil
             idleBuffer = nil
             latestImage = nil
@@ -107,6 +148,25 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
             pendingBytes = 0
             lastManualFingerprint = nil
         }
+    }
+    func stop() async {
+        let activeStream: SCStream? = lock.withLock {
+            let s = stream
+            stream = nil
+            stopped = true
+            latestBuffer = nil
+            idleBuffer = nil
+            latestImage = nil
+            latestFrameUptimeNs = 0
+            watchedAfterSeq = nil
+            firstFrameAfterWatchNs = nil
+            pending.removeAll()
+            pendingBytes = 0
+            lastManualFingerprint = nil
+            return s
+        }
+        if let activeStream { try? await activeStream.stopCapture() }
+        clearBuffersAndStopReceiving()
     }
     /// 计算 CVPixelBuffer 中的整数像素裁剪区域。
     private func pixelCropBounds(width: Int, height: Int) -> (minX: Int, minY: Int, width: Int, height: Int)? {
@@ -458,6 +518,10 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // 由采集队列串行调用。回归测试可直接送入像素缓冲，无需请求录屏权限。
     func receiveFrame(_ buffer: CVPixelBuffer, at nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
         let needBuffer = buffering
         if !needBuffer {
             // 自动模式：仅零拷贝更新最新 CVPixelBuffer，避免未消费帧白白做 GPU→CPU 读回。
