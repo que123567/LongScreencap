@@ -2349,3 +2349,18 @@ do {
     assert(!isScreenCapturePermissionError(unrelated), "Non-permission error must not be misclassified")
     print("PASS: isScreenCapturePermissionError classifies permission vs non-permission errors")
 }
+
+// MARK: - P1-4 回归测试：停止热键持有条件（防止 targetApp 为空或切应用时全局劫持 Esc）
+do {
+    assert(shouldHoldStopHotkeys(capturing: true, targetPID: 100, frontmostPID: 100),
+           "Must hold stop hotkeys when capturing and target app is frontmost")
+    assert(!shouldHoldStopHotkeys(capturing: true, targetPID: nil, frontmostPID: 100),
+           "Must NOT hold global stop hotkeys when targetApp is unknown")
+    assert(!shouldHoldStopHotkeys(capturing: true, targetPID: 100, frontmostPID: 200),
+           "Must NOT hold stop hotkeys when another app is frontmost")
+    assert(!shouldHoldStopHotkeys(capturing: true, targetPID: 100, frontmostPID: nil),
+           "Must NOT hold stop hotkeys when frontmost app is unknown")
+    assert(!shouldHoldStopHotkeys(capturing: false, targetPID: 100, frontmostPID: 100),
+           "Must NOT hold stop hotkeys outside capturing phase")
+    print("PASS: shouldHoldStopHotkeys prevents global Esc hijack when target is nil or inactive")
+}

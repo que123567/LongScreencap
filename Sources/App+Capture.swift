@@ -242,6 +242,10 @@ extension App {
                     self.setStatus(msg); self.showToast(msg, symbol: "macwindow.badge.plus")
                     self.show(); return
                 }
+                // 若前面未通过 AX/光标点解析出 targetApp，从命中的目标窗口回填所属应用。
+                if self.targetApp == nil, let ownerPID = targetWindow.owningApplication?.processID {
+                    self.targetApp = NSRunningApplication(processIdentifier: ownerPID)
+                }
                 // 记住本次合法选区，供「按上次选区再截一次 (⌘⇧R)」复用。
                 self.lastSelectionRect = rect
                 self.lastSelectionScreenID = id
@@ -449,8 +453,16 @@ extension App {
         paceControl?.isEnabled = false
         buildStatusMenu()
         showHUD()
-        registerStopHotkeys()
         targetApp?.activate(options: [])
+        if shouldHoldStopHotkeys(
+            capturing: capturing,
+            targetPID: targetApp?.processIdentifier,
+            frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        ) {
+            registerStopHotkeys()
+        } else {
+            unregisterStopHotkeys()
+        }
         let session = CaptureSession()
         activeSession = session
         session.buffersFrames = !sessionAutomatic
@@ -488,7 +500,15 @@ extension App {
                         isPaused = false
                         updateHUDModeAppearance(paused: false)
                     }
-                    if capturing { registerStopHotkeys() }
+                    if shouldHoldStopHotkeys(
+                        capturing: capturing,
+                        targetPID: targetApp?.processIdentifier,
+                        frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    ) {
+                        registerStopHotkeys()
+                    } else {
+                        unregisterStopHotkeys()
+                    }
                     // 自动模式的稳定快照已带采样像素与单调时钟指标；手动模式仍在 detached 里现算。
                     var sampledData: [UInt8]?
                     var snapshotMetrics: StableSnapshotMetrics?

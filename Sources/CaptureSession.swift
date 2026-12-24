@@ -70,6 +70,13 @@ func isScreenCapturePermissionError(_ error: Error) -> Bool {
     return msg.contains("permission") || msg.contains("declined") || msg.contains("screen recording") || msg.contains("屏幕录制")
 }
 
+/// 判断当前是否应持有全局停止热键（Esc / ⌘⇧X）：
+/// 仅在采集中、已明确目标应用且目标应用位于前台时持有，避免切去别的应用或目标未知时全局劫持 Esc。
+func shouldHoldStopHotkeys(capturing: Bool, targetPID: pid_t?, frontmostPID: pid_t?) -> Bool {
+    guard capturing, let targetPID, let frontmostPID else { return false }
+    return targetPID == frontmostPID
+}
+
 // One ScreenCaptureKit session per long screenshot; callbacks never request permission.
 final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     // 回调在专用队列运行；与主线程共享的帧、错误和缓存均需持锁访问。

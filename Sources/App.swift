@@ -166,10 +166,12 @@ struct SegmentEdits: Equatable, Sendable {
                     owner.repeatLastCapture()
                 } else {
                     // 停止热键随前台应用动态注册/注销；这里是注销竞态的兜底，
-                    // 按键已被 Carbon 消费，切走目标应用时不响应也不转发。
-                    guard owner.capturing else { return }
-                    if let target = owner.targetApp,
-                       NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier { return }
+                    // 仅在目标应用明确且处于前台时响应，防止 targetApp 为空或切走应用时误停。
+                    guard shouldHoldStopHotkeys(
+                        capturing: owner.capturing,
+                        targetPID: owner.targetApp?.processIdentifier,
+                        frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    ) else { return }
                     owner.stopReason = "已按快捷键停止"; owner.finish()
                 }
             }
