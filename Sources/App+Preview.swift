@@ -19,6 +19,8 @@ private weak var previewSegmentContainer: NSView?
 private weak var previewDragChip: DragExportChip?
 private var previewToolbarDelegate: PreviewToolbarDelegate?
 private var previewLoadToken: UInt64 = 0
+private var previewLoadedSegmentIndex: Int?
+private var previewLoadingSegment = false
 private var previewTempDragURL: URL?
 private var previewTempDragVersion: UInt64 = 0
 private var previewTempDragCachedVersion: UInt64 = 0
@@ -363,6 +365,11 @@ private final class DragGripDotsView: NSView {
 /// 底栏新版原生「拖到其他应用」拖拽手柄：带抓手圆点、实时长图迷你缩略图、小手光标与单击引导 Popover。
 final class DragExportChip: NSView, NSDraggingSource {
     var onPrepareDragFile: (() -> URL?)?
+    var isDragEnabled = true {
+        didSet {
+            alphaValue = isDragEnabled ? 1.0 : 0.45
+        }
+    }
 
     private let borderLayer = CAShapeLayer()
     private let thumbView = NSImageView()
@@ -491,13 +498,14 @@ final class DragExportChip: NSView, NSDraggingSource {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isDragEnabled else { return }
         mouseDownPoint = convert(event.locationInWindow, from: nil)
         didStartDrag = false
         NSCursor.closedHand.set()
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !didStartDrag else { return }
+        guard isDragEnabled, !didStartDrag else { return }
         let cur = convert(event.locationInWindow, from: nil)
         if hypot(cur.x - mouseDownPoint.x, cur.y - mouseDownPoint.y) < 4 { return }
 
@@ -1264,9 +1272,15 @@ extension App: NSWindowDelegate {
 
         previewLoadToken &+= 1
         let token = previewLoadToken
+        // 切段即刻失效拖拽缓存，避免解码完成前拖出上一段图片。
+        previewTempDragVersion &+= 1
+        previewTempDragTask?.cancel()
 
         if index >= 0 && index < sealedSegments.count {
             let seg = sealedSegments[index]
+            previewLoadingSegment = true
+            previewCopyButton?.isEnabled = false
+            previewDragChip?.isDragEnabled = false
             previewSizeLabel?.stringValue = "第 \(index + 1)/\(count) 段 · \(seg.width) × \(seg.height)（加载中…）"
             let url = seg.fileURL
             Task.detached(priority: .userInitiated) {
@@ -1277,15 +1291,40 @@ extension App: NSWindowDelegate {
                     decoded = nil
                 }
                 await MainActor.run { [weak self] in
-                    guard let self, previewLoadToken == token, let decoded else { return }
-                    self.applyPreviewImage(decoded, at: index)
+                    guard let self, previewLoadToken == token else { return }
+                    previewLoadingSegment = false
+                    if let decoded {
+                        previewLoadedSegmentIndex = index
+                        previewCopyButton?.isEnabled = true
+                        previewDragChip?.isDragEnabled = true
+                        self.applyPreviewImage(decoded, at: index)
+                    } else {
+                        previewLoadedSegmentIndex = nil
+                        previewCanvas?.cgImage = nil
+                        previewDragChip?.updateThumbnail(nil)
+                        previewCopyButton?.isEnabled = false
+                        previewDragChip?.isDragEnabled = false
+                        previewSizeLabel?.stringValue = "第 \(index + 1)/\(count) 段 · 读取失败"
+                        self.showToast("第 \(index + 1) 段临时文件读取失败", symbol: "exclamationmark.triangle")
+                    }
                 }
             }
             return
         }
 
+        previewLoadingSegment = false
         if let image = stitchImage() {
+            previewLoadedSegmentIndex = index
+            previewCopyButton?.isEnabled = true
+            previewDragChip?.isDragEnabled = true
             applyPreviewImage(image, at: index)
+        } else {
+            previewLoadedSegmentIndex = nil
+            previewCanvas?.cgImage = nil
+            previewDragChip?.updateThumbnail(nil)
+            previewCopyButton?.isEnabled = false
+            previewDragChip?.isDragEnabled = false
+            previewSizeLabel?.stringValue = "当前分段合成失败（内存不足）"
         }
     }
 
@@ -1359,6 +1398,9 @@ extension App: NSWindowDelegate {
         stitchSession.reset(); cachedStitchedImage = nil; stopReason = ""
         segmentEdits.removeAll()
         lastCaptureSaved = false
+        previewLoadToken &+= 1
+        previewLoadingSegment = false
+        previewLoadedSegmentIndex = nil
         previewTempDragTask?.cancel()
         previewTempDragTask = nil
         previewTempDragVersion &+= 1
@@ -1367,6 +1409,7 @@ extension App: NSWindowDelegate {
             try? FileManager.default.removeItem(at: dragURL)
             previewTempDragURL = nil
         }
+        previewDragChip?.isDragEnabled = true
         previewDragChip?.updateThumbnail(nil)
         previewCanvas?.cgImage = nil
         previewCanvas?.resetEdits()
@@ -1423,6 +1466,10 @@ extension App: NSWindowDelegate {
 
     /// 为原生「拖到其他应用」返回临时图片文件：优先命中后台预编码缓存，零卡顿起拖。
     private func prepareTempDragFile() -> URL? {
+        guard !previewLoadingSegment, previewLoadedSegmentIndex == currentSegmentIndex else {
+            showToast("分段加载中，请稍候再拖拽", symbol: "hourglass")
+            return nil
+        }
         if previewTempDragCachedVersion == previewTempDragVersion,
            let cached = previewTempDragURL,
            FileManager.default.fileExists(atPath: cached.path) {
@@ -1447,6 +1494,10 @@ extension App: NSWindowDelegate {
     /// 后台编码 PNG 写入系统剪贴板（自动应用当前头尾裁剪与马赛克打码）。
     @objc func copyToClipboard() {
         guard hasCapture else { setStatus("没有可复制的截图。"); return }
+        guard !previewLoadingSegment else {
+            showToast("分段加载中，请稍候再复制", symbol: "hourglass")
+            return
+        }
         syncCurrentSegmentEdits()
         let idx = min(max(0, currentSegmentIndex), max(0, segmentCount - 1))
         let isMulti = segmentCount > 1
@@ -1458,7 +1509,9 @@ extension App: NSWindowDelegate {
         let hasEdits = !segEdit.isEmpty
 
         let sealedCopy: SealedSegment? = (idx < sealedSegments.count) ? sealedSegments[idx] : nil
-        let memImage: CGImage? = (sealedCopy == nil) ? stitchImage() : previewCanvas?.cgImage
+        let memImage: CGImage? = (sealedCopy == nil)
+            ? stitchImage()
+            : (previewLoadedSegmentIndex == idx ? previewCanvas?.cgImage : nil)
         guard sealedCopy != nil || memImage != nil else {
             showToast("图片过大，无法分配内存", symbol: "exclamationmark.triangle")
             return
