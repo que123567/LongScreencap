@@ -1,4 +1,5 @@
 import Cocoa
+import ScreenCaptureKit
 
 func makeTest(_ offset: Int) -> CGImage {
  let w = 200, h = 300
@@ -2334,4 +2335,17 @@ do {
     let overLimit = CGRect(x: 97.4, y: 210, width: 400, height: 300)
     assert(windowCrop(selection: overLimit, window: win, edgeTolerance: 2.5) == nil, "Overshoot beyond 2.5pt must be rejected")
     print("PASS: windowCrop edgeTolerance clamps within 2.5pt and rejects beyond tolerance")
+}
+
+// MARK: - P1-3 回归测试：屏幕录制权限错误识别
+do {
+    let declined = NSError(domain: SCStreamErrorDomain, code: SCStreamError.userDeclined.rawValue, userInfo: nil)
+    assert(isScreenCapturePermissionError(declined), "SCStreamError.userDeclined must be recognized as permission error")
+
+    let localizedPerm = NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "Screen recording permission denied"])
+    assert(isScreenCapturePermissionError(localizedPerm), "Localized permission description must be recognized")
+
+    let unrelated = NSError(domain: "Test", code: 2, userInfo: [NSLocalizedDescriptionKey: "Display disconnected"])
+    assert(!isScreenCapturePermissionError(unrelated), "Non-permission error must not be misclassified")
+    print("PASS: isScreenCapturePermissionError classifies permission vs non-permission errors")
 }

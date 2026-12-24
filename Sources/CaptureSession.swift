@@ -60,6 +60,16 @@ func awaitWithTimeout(timeoutNs: UInt64, operation: @escaping @Sendable () async
     }
 }
 
+/// 判断采集流错误是否属于屏幕录制权限拒绝，用于无画面失败时弹出权限引导卡片。
+func isScreenCapturePermissionError(_ error: Error) -> Bool {
+    let ns = error as NSError
+    if ns.domain == SCStreamErrorDomain {
+        return ns.code == SCStreamError.userDeclined.rawValue
+    }
+    let msg = ns.localizedDescription.lowercased()
+    return msg.contains("permission") || msg.contains("declined") || msg.contains("screen recording") || msg.contains("屏幕录制")
+}
+
 // One ScreenCaptureKit session per long screenshot; callbacks never request permission.
 final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     // 回调在专用队列运行；与主线程共享的帧、错误和缓存均需持锁访问。

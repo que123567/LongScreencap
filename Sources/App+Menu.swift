@@ -66,7 +66,12 @@ private let scrollPacePresets: [ScrollPacePreset] = [
 ]
 
 // 菜单、持久化设置、单色图标、可交互 Toast 与权限引导卡片。
-extension App {
+extension App: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === item?.menu else { return }
+        menu.item(withTag: 9001)?.isHidden = !(automatic && !AXIsProcessTrusted())
+        menu.item(withTag: 9002)?.isHidden = CGPreflightScreenCaptureAccess()
+    }
     private var currentScrollPaceIndex: Int {
         if scrollFraction <= 0.375 { return 0 }
         if scrollFraction <= 0.675 { return 1 }
@@ -435,7 +440,7 @@ extension App {
     /// 重建时创建新控件，避免旧菜单销毁时移走复用控件，留下空白。
     func buildStatusMenu() {
         item.button?.image = menuBarIcon(capturing: capturing, hasUnsaved: hasUnsavedCapture)
-        let menu = NSMenu(); menu.autoenablesItems = false
+        let menu = NSMenu(); menu.autoenablesItems = false; menu.delegate = self
         let header = NSMenuItem.sectionHeader(title: statusMenuHeader())
         statusHeader = header; menu.addItem(header)
 
@@ -621,13 +626,16 @@ extension App {
         }
         advancedItem.submenu = advancedMenu; menu.addItem(advancedItem)
 
-        // 权限直达：只打开系统设置对应面板，绝不主动请求授权。
-        if automatic && !AXIsProcessTrusted() {
-            action("需要辅助功能权限 · 前往设置…", #selector(openAccessibilitySettings), symbol: "lock.shield")
-        }
-        if !CGPreflightScreenCaptureAccess() {
-            action("需要屏幕录制权限 · 前往设置…", #selector(openScreenCaptureSettings), symbol: "lock.shield")
-        }
+        // 权限直达：只打开系统设置对应面板，绝不主动请求授权；常驻隐藏并在 menuWillOpen 动态刷新。
+        let axItem = NSMenuItem(title: "需要辅助功能权限 · 前往设置…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+        axItem.target = self; axItem.tag = 9001; axItem.image = symbolImage("lock.shield")
+        axItem.isHidden = !(automatic && !AXIsProcessTrusted())
+        menu.addItem(axItem)
+
+        let scItem = NSMenuItem(title: "需要屏幕录制权限 · 前往设置…", action: #selector(openScreenCaptureSettings), keyEquivalent: "")
+        scItem.target = self; scItem.tag = 9002; scItem.image = symbolImage("lock.shield")
+        scItem.isHidden = CGPreflightScreenCaptureAccess()
+        menu.addItem(scItem)
 
         // 仅在录制中展示实时状态行，空闲态不再残留一次性操作提示（改由 Toast 承接）。
         statusInfo = nil

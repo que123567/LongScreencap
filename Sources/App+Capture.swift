@@ -459,6 +459,7 @@ extension App {
         session.windowSize = captureWindowSize
         task = Task {
             let wheelMonitor = sessionAutomatic ? observeUpwardScroll() : nil
+            var captureFailedError: Error?
             do {
                 guard let filter, let config else { throw NSError(domain: "LongScreenshot", code: 1, userInfo: [NSLocalizedDescriptionKey: "缺少截图区域"]) }
                 try await session.start(filter: filter, configuration: config)
@@ -701,6 +702,7 @@ extension App {
             } catch is CancellationError {
                 // Always release the capture session, including cancellation during startup.
             } catch {
+                captureFailedError = error
                 Log.write("capture error: \((error as NSError).domain)/\((error as NSError).code) \(error.localizedDescription)")
                 stopReason = "截取失败（不会自动重试）：\((error as NSError).domain) / \((error as NSError).code) · \(error.localizedDescription)"; finish()
             }
@@ -753,6 +755,15 @@ extension App {
                 }
                 currentSegmentIndex = 0
                 showPreview()
+            } else if let err = captureFailedError {
+                if isScreenCapturePermissionError(err) || !CGPreflightScreenCaptureAccess() {
+                    showPermissionGuide(.screenCapture)
+                } else {
+                    let msg = stopReason.isEmpty ? "采集失败：\(err.localizedDescription)" : stopReason
+                    showToast(msg, symbol: "exclamationmark.triangle", duration: 4.0)
+                }
+            } else if !stopReason.isEmpty && stopReason != "已手动停止" && stopReason != "已按快捷键停止" {
+                showToast(stopReason, symbol: "exclamationmark.triangle", duration: 3.5)
             }
         }
     }
