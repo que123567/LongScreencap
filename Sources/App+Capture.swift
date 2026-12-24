@@ -436,6 +436,7 @@ extension App {
     func begin() {
         clearSealedSegments()
         stitchSession.reset(); cachedStitchedImage = nil
+        segmentEdits.removeAll()
         lastCaptureSaved = false
         discardPending = false
         sessionAutomatic = automatic

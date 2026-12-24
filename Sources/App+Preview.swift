@@ -131,12 +131,21 @@ final class PreviewCanvasView: NSView {
         rebuildOverlayLayers()
     }
 
-    func resetEdits() {
-        topTrimRatio = 0
-        bottomTrimRatio = 0
-        mosaicRects.removeAll()
+    var edits: SegmentEdits {
+        SegmentEdits(topTrimRatio: topTrimRatio, bottomTrimRatio: bottomTrimRatio, mosaicRects: mosaicRects)
+    }
+
+    func applyEdits(_ edits: SegmentEdits) {
+        topTrimRatio = edits.topTrimRatio
+        bottomTrimRatio = edits.bottomTrimRatio
+        mosaicRects = edits.mosaicRects
         activeMosaicRect = nil
+        dragAction = .none
         rebuildOverlayLayers()
+    }
+
+    func resetEdits() {
+        applyEdits(SegmentEdits())
     }
 
     func undoLastMosaic() {
@@ -646,6 +655,7 @@ private final class PreviewToolbarDelegate: NSObject, NSToolbarDelegate {
 }
 
 /// 在后台线程应用头尾裁剪与马赛克打码，生成最终导出/复制用 CGImage。
+/// 无编辑时原样返回 `base`；有编辑但渲染失败时返回 `nil`（绝不静默回退未脱敏原图）。
 func renderEditedImage(_ base: CGImage, topTrimRatio: CGFloat, bottomTrimRatio: CGFloat, mosaicRects: [CGRect]) -> CGImage? {
     let hasTrim = topTrimRatio > 0.001 || bottomTrimRatio > 0.001
     let hasMosaic = !mosaicRects.isEmpty
@@ -653,13 +663,16 @@ func renderEditedImage(_ base: CGImage, topTrimRatio: CGFloat, bottomTrimRatio: 
 
     let origW = base.width
     let origH = base.height
+    guard origW > 0, origH > 0 else { return nil }
     let cropTop = min(origH - 1, max(0, Int((CGFloat(origH) * topTrimRatio).rounded())))
     let cropBottom = min(origH - cropTop - 1, max(0, Int((CGFloat(origH) * bottomTrimRatio).rounded())))
     let outH = max(1, origH - cropTop - cropBottom)
 
-    let cs = base.colorSpace ?? CGColorSpaceCreateDeviceRGB()
-    guard let ctx = CGContext(data: nil, width: origW, height: outH, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-        return base
+    let primaryCS = base.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = CGContext(data: nil, width: origW, height: outH, bitsPerComponent: 8, bytesPerRow: 0, space: primaryCS, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        ?? CGContext(data: nil, width: origW, height: outH, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    guard let ctx else {
+        return nil
     }
 
     // CoreGraphics 原点在左下角：将原图按裁剪偏移绘入目标画布
@@ -693,7 +706,7 @@ func renderEditedImage(_ base: CGImage, topTrimRatio: CGFloat, bottomTrimRatio: 
             }
         }
     }
-    return ctx.makeImage() ?? base
+    return ctx.makeImage()
 }
 
 // 大图编码在后台线程执行，避免阻塞主线程（供分段封存与导出共用）。
@@ -716,34 +729,58 @@ func encodeImage(_ image: CGImage, format: ExportFormat, to url: URL) -> Bool {
     return CGImageDestinationFinalize(destination)
 }
 
-/// 将一张或多张超长图按 A4 比例（高≈宽×1.414）自动分页导出为清晰多页 PDF。
-func encodeMultiPagePDF(images: [CGImage], to url: URL) -> Bool {
-    guard let consumer = CGDataConsumer(url: url as CFURL) else { return false }
+/// 流式按段写入多页 PDF：每段在独立 autoreleasepool 内按需加载、分页绘制并立即释放，
+/// 避免满配多段长图同时驻留内存导致数 GB 峰值；任一段加载、渲染或裁剪失败均中止并清理不完整文件。
+func encodeMultiPagePDFStreaming(segmentCount: Int, to url: URL, loadSegment: (Int) -> CGImage?) -> Bool {
+    guard segmentCount > 0,
+          let consumer = CGDataConsumer(url: url as CFURL) else { return false }
     var dummyBox = CGRect(x: 0, y: 0, width: 595, height: 842)
     guard let pdf = CGContext(consumer: consumer, mediaBox: &dummyBox, nil) else { return false }
 
-    for img in images {
-        let w = img.width
-        let h = img.height
-        guard w > 0, h > 0 else { continue }
-        let pagePixelH = max(w, Int((Double(w) * 1.414).rounded()))
-        var yOffset = 0
-        while yOffset < h {
-            let sliceH = min(pagePixelH, h - yOffset)
-            let cropRect = CGRect(x: 0, y: yOffset, width: w, height: sliceH)
-            if let slice = img.cropping(to: cropRect) {
+    var wroteAnyPage = false
+    for idx in 0..<segmentCount {
+        let segmentOK: Bool = autoreleasepool {
+            guard let img = loadSegment(idx), img.width > 0, img.height > 0 else {
+                return false
+            }
+            let w = img.width
+            let h = img.height
+            let pagePixelH = max(w, Int((Double(w) * 1.414).rounded()))
+            var yOffset = 0
+            while yOffset < h {
+                let sliceH = min(pagePixelH, h - yOffset)
+                let cropRect = CGRect(x: 0, y: yOffset, width: w, height: sliceH)
+                guard let slice = img.cropping(to: cropRect) else {
+                    return false
+                }
                 let pageW: CGFloat = 595
                 let pageH = pageW * CGFloat(sliceH) / CGFloat(w)
                 var box = CGRect(x: 0, y: 0, width: pageW, height: pageH)
                 pdf.beginPage(mediaBox: &box)
                 pdf.draw(slice, in: box)
                 pdf.endPage()
+                wroteAnyPage = true
+                yOffset += sliceH
             }
-            yOffset += sliceH
+            return true
+        }
+        if !segmentOK {
+            pdf.closePDF()
+            try? FileManager.default.removeItem(at: url)
+            return false
         }
     }
     pdf.closePDF()
+    if !wroteAnyPage {
+        try? FileManager.default.removeItem(at: url)
+        return false
+    }
     return true
+}
+
+/// 将一张或多张超长图按 A4 比例（高≈宽×1.414）自动分页导出为清晰多页 PDF。
+func encodeMultiPagePDF(images: [CGImage], to url: URL) -> Bool {
+    encodeMultiPagePDFStreaming(segmentCount: images.count, to: url) { images[$0] }
 }
 
 private func encodePNGData(_ image: CGImage) -> Data? {
@@ -885,8 +922,8 @@ extension App: NSWindowDelegate {
             panel.delegate = self
             panel.onCopy = { [weak self] in self?.copyToClipboard() }
             panel.onUndo = { [weak self] in
+                guard self != nil else { return }
                 previewCanvas?.undoLastMosaic()
-                self?.updatePreviewMetaLabels()
             }
             panel.onZoomStep = { [weak self] delta in self?.stepPreviewZoom(delta) }
             panel.onZoomReset = { [weak self] in self?.setPreviewZoom(.fitWidth) }
@@ -969,8 +1006,7 @@ extension App: NSWindowDelegate {
 
             let canvas = PreviewCanvasView(frame: .zero)
             canvas.onEditChanged = { [weak self] in
-                self?.updatePreviewMetaLabels()
-                self?.scheduleDragFilePrewarm()
+                self?.handlePreviewEditChanged()
             }
             scroll.documentView = canvas
             content.addSubview(scroll)
@@ -1087,6 +1123,14 @@ extension App: NSWindowDelegate {
             previewDragChip = dragChip
         }
 
+        if previewWindow?.isVisible == true, previewCanvas?.cgImage != nil {
+            updatePreviewSaveButtonTitle()
+            updatePreviewMetaLabels()
+            previewWindow?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
         previewZoom = .fitWidth
         previewZoomControl?.selectedSegment = 0
         previewSaveButton?.isEnabled = true
@@ -1095,14 +1139,37 @@ extension App: NSWindowDelegate {
         previewMosaicButton?.state = .off
         previewCanvas?.trimMode = false
         previewCanvas?.mosaicMode = false
-        previewCanvas?.resetEdits()
         updatePreviewSaveButtonTitle()
 
         let clamped = min(max(0, currentSegmentIndex), max(0, segmentCount - 1))
+        let restoredEdits = segmentEdits[clamped] ?? SegmentEdits()
+        previewCanvas?.applyEdits(restoredEdits)
+        previewUndoButton?.isHidden = restoredEdits.mosaicRects.isEmpty
         previewWindow?.contentView?.layoutSubtreeIfNeeded()
         displayPreviewSegment(at: clamped)
         previewWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func syncCurrentSegmentEdits() {
+        guard let canvas = previewCanvas else { return }
+        let edits = canvas.edits
+        if edits.isEmpty {
+            segmentEdits.removeValue(forKey: currentSegmentIndex)
+        } else {
+            segmentEdits[currentSegmentIndex] = edits
+        }
+    }
+
+    private func handlePreviewEditChanged() {
+        syncCurrentSegmentEdits()
+        if lastCaptureSaved {
+            lastCaptureSaved = false
+            updatePreviewSaveButtonTitle()
+            buildStatusMenu()
+        }
+        updatePreviewMetaLabels()
+        scheduleDragFilePrewarm()
     }
 
     private func notifyPreviewHidden() {
@@ -1147,8 +1214,6 @@ extension App: NSWindowDelegate {
 
     @objc private func undoMosaic() {
         previewCanvas?.undoLastMosaic()
-        updatePreviewMetaLabels()
-        scheduleDragFilePrewarm()
     }
 
     private func applyPreviewImage(_ image: CGImage, at index: Int) {
@@ -1231,7 +1296,10 @@ extension App: NSWindowDelegate {
         guard segmentCount > 1 else { return }
         let next = min(segmentCount - 1, max(0, currentSegmentIndex + delta))
         if next != currentSegmentIndex {
-            previewCanvas?.resetEdits()
+            syncCurrentSegmentEdits()
+            let nextEdits = segmentEdits[next] ?? SegmentEdits()
+            previewCanvas?.applyEdits(nextEdits)
+            previewUndoButton?.isHidden = nextEdits.mosaicRects.isEmpty
             displayPreviewSegment(at: next)
         }
     }
@@ -1289,6 +1357,7 @@ extension App: NSWindowDelegate {
     func clearResult() {
         clearSealedSegments()
         stitchSession.reset(); cachedStitchedImage = nil; stopReason = ""
+        segmentEdits.removeAll()
         lastCaptureSaved = false
         previewTempDragTask?.cancel()
         previewTempDragTask = nil
@@ -1378,13 +1447,15 @@ extension App: NSWindowDelegate {
     /// 后台编码 PNG 写入系统剪贴板（自动应用当前头尾裁剪与马赛克打码）。
     @objc func copyToClipboard() {
         guard hasCapture else { setStatus("没有可复制的截图。"); return }
+        syncCurrentSegmentEdits()
         let idx = min(max(0, currentSegmentIndex), max(0, segmentCount - 1))
         let isMulti = segmentCount > 1
         let defaultTitle = isMulti ? "复制本段" : "复制"
-        let topR = previewCanvas?.topTrimRatio ?? 0
-        let botR = previewCanvas?.bottomTrimRatio ?? 0
-        let mos = previewCanvas?.mosaicRects ?? []
-        let hasEdits = topR > 0.001 || botR > 0.001 || !mos.isEmpty
+        let segEdit = segmentEdits[idx] ?? SegmentEdits()
+        let topR = segEdit.topTrimRatio
+        let botR = segEdit.bottomTrimRatio
+        let mos = segEdit.mosaicRects
+        let hasEdits = !segEdit.isEmpty
 
         let sealedCopy: SealedSegment? = (idx < sealedSegments.count) ? sealedSegments[idx] : nil
         let memImage: CGImage? = (sealedCopy == nil) ? stitchImage() : previewCanvas?.cgImage
@@ -1437,8 +1508,9 @@ extension App: NSWindowDelegate {
                         }
                     }
                 } else {
-                    self.setStatus("复制失败，请尝试保存为文件。")
-                    self.showToast("复制失败，请尝试保存为文件", symbol: "exclamationmark.triangle")
+                    let msg = hasEdits ? "编辑渲染或复制失败，未复制原图，请重试" : "复制失败，请尝试保存为文件"
+                    self.setStatus("\(msg)。")
+                    self.showToast(msg, symbol: "exclamationmark.triangle")
                     previewCopyButton?.isEnabled = true
                     previewCopyButton?.title = defaultTitle
                 }
@@ -1448,14 +1520,16 @@ extension App: NSWindowDelegate {
 
     @objc func save() {
         guard hasCapture else { setStatus("没有可保存的截图。"); return }
+        syncCurrentSegmentEdits()
         let count = segmentCount
         let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
         let panel = NSSavePanel()
         let initialFormat = exportFormat
-        let topR = previewCanvas?.topTrimRatio ?? 0
-        let botR = previewCanvas?.bottomTrimRatio ?? 0
-        let mos = previewCanvas?.mosaicRects ?? []
-        let editedSegIndex = currentSegmentIndex
+        let editsSnapshot = segmentEdits
+        let singleEdits = editsSnapshot[currentSegmentIndex] ?? editsSnapshot[0] ?? SegmentEdits()
+        let topR = singleEdits.topTrimRatio
+        let botR = singleEdits.bottomTrimRatio
+        let mos = singleEdits.mosaicRects
 
         func contentType(for fmt: ExportFormat) -> UTType {
             switch fmt {
@@ -1504,11 +1578,13 @@ extension App: NSWindowDelegate {
             previewSaveButton?.isEnabled = false
             setStatus("正在保存 \(chosenFormat.shortLabel)…")
             Task.detached(priority: .userInitiated) {
-                let finalImg = renderEditedImage(baseImage, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos) ?? baseImage
-                let ok = encodeImage(finalImg, format: chosenFormat, to: url)
+                let finalImg = singleEdits.isEmpty
+                    ? baseImage
+                    : renderEditedImage(baseImage, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos)
+                let ok = finalImg.map { encodeImage($0, format: chosenFormat, to: url) } ?? false
                 await MainActor.run {
                     previewSaveButton?.isEnabled = true
-                    if ok {
+                    if ok, let finalImg {
                         Log.write("saved \(finalImg.width)x\(finalImg.height) \(chosenFormat.shortLabel) to \(url.lastPathComponent)")
                         self.lastCaptureSaved = true
                         self.setStatus("已保存 \(finalImg.width) × \(finalImg.height) \(chosenFormat.shortLabel)")
@@ -1519,6 +1595,10 @@ extension App: NSWindowDelegate {
                         self.showToast("已保存 \(url.lastPathComponent)", symbol: "checkmark.circle.fill", duration: 4.5, actionTitle: "在 Finder 中显示") {
                             NSWorkspace.shared.activateFileViewerSelecting([url])
                         }
+                    } else if finalImg == nil {
+                        Log.write("save aborted: edit render failed for \(url.path)")
+                        self.setStatus("裁剪/打码渲染失败，未保存原图，请重试。")
+                        self.showToast("裁剪/打码渲染失败，未保存原图", symbol: "exclamationmark.triangle")
                     } else {
                         Log.write("save failed for \(url.path)")
                         self.setStatus("保存失败，截图仍保留，可重试。")
@@ -1549,21 +1629,33 @@ extension App: NSWindowDelegate {
         previewSaveButton?.isEnabled = false
 
         if chosenFormat == .pdf {
+            let expectedCount = sealedSnapshot.count + (tailImage == nil ? 0 : 1)
+            guard expectedCount == count else {
+                previewSaveButton?.isEnabled = true
+                self.setStatus("尾段合成失败，PDF 导出已中止，截图仍保留。")
+                self.showToast("尾段合成失败，PDF 导出已中止", symbol: "exclamationmark.triangle")
+                return
+            }
             setStatus("正在导出多页 PDF…")
             Task.detached(priority: .userInitiated) {
-                var allImages: [CGImage] = []
-                for (i, seg) in sealedSnapshot.enumerated() {
-                    if let src = CGImageSourceCreateWithURL(seg.fileURL as CFURL, nil),
-                       let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                        let rendered = (i == editedSegIndex) ? (renderEditedImage(img, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos) ?? img) : img
-                        allImages.append(rendered)
+                let ok = encodeMultiPagePDFStreaming(segmentCount: expectedCount, to: baseURL) { idx in
+                    let segEdit = editsSnapshot[idx] ?? SegmentEdits()
+                    let rawImg: CGImage?
+                    if idx < sealedSnapshot.count {
+                        let seg = sealedSnapshot[idx]
+                        if let src = CGImageSourceCreateWithURL(seg.fileURL as CFURL, nil) {
+                            rawImg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+                        } else {
+                            rawImg = nil
+                        }
+                    } else {
+                        rawImg = tailImage
                     }
+                    guard let rawImg else { return nil }
+                    return segEdit.isEmpty
+                        ? rawImg
+                        : renderEditedImage(rawImg, topTrimRatio: segEdit.topTrimRatio, bottomTrimRatio: segEdit.bottomTrimRatio, mosaicRects: segEdit.mosaicRects)
                 }
-                if let tail = tailImage {
-                    let rendered = (sealedSnapshot.count == editedSegIndex) ? (renderEditedImage(tail, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos) ?? tail) : tail
-                    allImages.append(rendered)
-                }
-                let ok = !allImages.isEmpty && encodeMultiPagePDF(images: allImages, to: baseURL)
                 await MainActor.run {
                     previewSaveButton?.isEnabled = true
                     if ok {
@@ -1576,8 +1668,8 @@ extension App: NSWindowDelegate {
                             NSWorkspace.shared.activateFileViewerSelecting([baseURL])
                         }
                     } else {
-                        self.setStatus("PDF 导出失败，截图仍保留，可重试。")
-                        self.showToast("PDF 导出失败，可重试", symbol: "exclamationmark.triangle")
+                        self.setStatus("PDF 导出失败（未写入不完整或未脱敏文件），截图仍保留。")
+                        self.showToast("PDF 导出失败，截图已保留可重试", symbol: "exclamationmark.triangle")
                     }
                 }
             }
@@ -1612,7 +1704,8 @@ extension App: NSWindowDelegate {
                     group.addTask {
                         switch job {
                         case let .sealed(i, srcURL, dest):
-                            let needsEdit = (i == editedSegIndex) && (topR > 0.001 || botR > 0.001 || !mos.isEmpty)
+                            let segEdit = editsSnapshot[i] ?? SegmentEdits()
+                            let needsEdit = !segEdit.isEmpty
                             if chosenFormat == .png && !needsEdit {
                                 let fm = FileManager.default
                                 do {
@@ -1625,12 +1718,17 @@ extension App: NSWindowDelegate {
                             } else {
                                 guard let src = CGImageSourceCreateWithURL(srcURL as CFURL, nil),
                                       let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return (i, nil) }
-                                let finalImg = needsEdit ? (renderEditedImage(img, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos) ?? img) : img
+                                guard let finalImg = needsEdit
+                                    ? renderEditedImage(img, topTrimRatio: segEdit.topTrimRatio, bottomTrimRatio: segEdit.bottomTrimRatio, mosaicRects: segEdit.mosaicRects)
+                                    : img else { return (i, nil) }
                                 return encodeImage(finalImg, format: chosenFormat, to: dest) ? (i, dest) : (i, nil)
                             }
                         case let .tail(i, img, dest):
-                            let needsEdit = (i == editedSegIndex) && (topR > 0.001 || botR > 0.001 || !mos.isEmpty)
-                            let finalImg = needsEdit ? (renderEditedImage(img, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos) ?? img) : img
+                            let segEdit = editsSnapshot[i] ?? SegmentEdits()
+                            let needsEdit = !segEdit.isEmpty
+                            guard let finalImg = needsEdit
+                                ? renderEditedImage(img, topTrimRatio: segEdit.topTrimRatio, bottomTrimRatio: segEdit.bottomTrimRatio, mosaicRects: segEdit.mosaicRects)
+                                : img else { return (i, nil) }
                             return encodeImage(finalImg, format: chosenFormat, to: dest) ? (i, dest) : (i, nil)
                         }
                     }
@@ -1652,7 +1750,7 @@ extension App: NSWindowDelegate {
             }
 
             let sorted = results.sorted { $0.0 < $1.0 }
-            let finalOK = !sorted.isEmpty && sorted.allSatisfy { $0.1 != nil }
+            let finalOK = sorted.count == count && sorted.allSatisfy { $0.1 != nil }
             let finalURLs = sorted.compactMap { $0.1 }
             await MainActor.run {
                 previewSaveButton?.isEnabled = true

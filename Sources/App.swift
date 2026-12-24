@@ -38,6 +38,17 @@ struct SealedSegment: Sendable {
     let height: Int
 }
 
+/// 单个分段的非破坏性预览编辑状态（头尾裁剪比例 + 归一化马赛克区域）。
+struct SegmentEdits: Equatable, Sendable {
+    var topTrimRatio: CGFloat = 0
+    var bottomTrimRatio: CGFloat = 0
+    var mosaicRects: [CGRect] = []
+
+    var isEmpty: Bool {
+        topTrimRatio <= 0.001 && bottomTrimRatio <= 0.001 && mosaicRects.isEmpty
+    }
+}
+
 /// 主线程上的应用协调器。共享状态在此声明，各职责在对应扩展文件中实现。
 @MainActor final class App: NSObject, NSApplicationDelegate {
     static let maxSegmentHeight = 60_000
@@ -91,6 +102,8 @@ struct SealedSegment: Sendable {
     var sealedTotalHeight = 0
     var tempSegmentDir: URL?
     var currentSegmentIndex = 0
+    // 按分段索引持久化预览编辑（裁剪与马赛克），切换分段或重开预览时不丢失。
+    var segmentEdits: [Int: SegmentEdits] = [:]
     var activeSegmentCount: Int { sealedSegments.count + sealTasks.count + (stitcher.isEmpty ? 0 : 1) }
     var segmentCount: Int { sealedSegments.count + (stitcher.isEmpty ? 0 : 1) }
     var overallTotalHeight: Int { sealedTotalHeight + totalHeight }
