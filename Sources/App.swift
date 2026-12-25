@@ -38,6 +38,13 @@ struct SealedSegment: Sendable {
     let height: Int
 }
 
+/// 单次或分段截图的交付生命周期状态：未导出、已通过剪贴板/拖拽消费、或已落盘保存为正式文件。
+enum CaptureDeliveryState: Equatable, Sendable {
+    case unexported
+    case delivered
+    case saved
+}
+
 /// 单个分段的非破坏性预览编辑状态（头尾裁剪比例 + 归一化马赛克区域）。
 struct SegmentEdits: Equatable, Sendable {
     var topTrimRatio: CGFloat = 0
@@ -84,10 +91,15 @@ struct SegmentEdits: Equatable, Sendable {
     var permissionPanel: NSPanel?
     var previewWindow: NSPanel?, previewImage: NSImageView?, previewScroll: NSScrollView?, previewSizeLabel: NSTextField!, previewReasonLabel: NSTextField?
     var statusHeader: NSMenuItem?
+    var menuBadgeView: NSView?
     var captureScreenFrame = NSRect.zero
     var discardPending = false
-    var lastCaptureSaved = false
-    // 每次新采集、清空结果或新增预览编辑时递增，用于拦截迟到的后台保存回调污染当前“已保存”状态。
+    var deliveryState: CaptureDeliveryState = .unexported
+    var deliveredSegments: Set<Int> = []
+    var recentTempDragURLs: [URL] = []
+    var lastCaptureSaved: Bool { deliveryState == .saved }
+    var isCaptureDelivered: Bool { deliveryState != .unexported }
+    // 每次新采集、清空结果或新增预览编辑时递增，用于拦截迟到的后台保存/复制回调污染当前交付状态。
     var captureSaveToken: UInt64 = 0
     var scrollFraction = 0.50
     // 用户持久化的默认模式；单次截图降级手动只改 sessionAutomatic，不污染后续截图。
@@ -112,7 +124,8 @@ struct SegmentEdits: Equatable, Sendable {
     var segmentCount: Int { sealedSegments.count + (stitcher.isEmpty ? 0 : 1) }
     var overallTotalHeight: Int { sealedTotalHeight + totalHeight }
     var hasCapture: Bool { !stitcher.isEmpty || !sealedSegments.isEmpty }
-    var hasUnsavedCapture: Bool { hasCapture && !lastCaptureSaved }
+    var hasUnsavedCapture: Bool { hasCapture && !isCaptureDelivered }
+    var hasAnyPreviewEdits: Bool { segmentEdits.values.contains { !$0.isEmpty } }
     var item: NSStatusItem!
     var scrollPoint = CGPoint.zero
     var targetApp: NSRunningApplication?
@@ -196,5 +209,9 @@ struct SegmentEdits: Equatable, Sendable {
             try? FileManager.default.removeItem(at: dir)
             tempSegmentDir = nil
         }
+        for url in recentTempDragURLs {
+            try? FileManager.default.removeItem(at: url)
+        }
+        recentTempDragURLs.removeAll()
     }
 }

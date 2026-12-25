@@ -23,6 +23,8 @@ final class SelectionView: NSView {
 
     var windowGuides: [WindowGuide] = []
     var initialAutomatic: Bool = true
+    var topSafeInset: CGFloat = 0
+    var onBecameActiveOverlay: (() -> Void)?
     var onModeChanged: ((Bool) -> Void)?
     var done: ((NSRect?) -> Void)?
 
@@ -117,7 +119,20 @@ final class SelectionView: NSView {
         }
     }
 
+    func clearSelection() {
+        guard !selection.isEmpty || isAdjusting || dragMode != .none else { return }
+        selection = .zero
+        isAdjusting = false
+        dragMode = .none
+        warningText = nil
+        warningReset?.cancel()
+        hideConfirmBar()
+        needsDisplay = true
+    }
+
     override func mouseDown(with event: NSEvent) {
+        onBecameActiveOverlay?()
+        window?.makeKey()
         warningText = nil
         warningReset?.cancel()
         let p = convert(event.locationInWindow, from: nil)
@@ -396,7 +411,8 @@ final class SelectionView: NSView {
             let tagSize = tagStr.size(withAttributes: tagAttrs)
             let tagW = tagSize.width + 12, tagH = tagSize.height + 5
             let tagX = min(max(guide.rect.minX + 8, bounds.minX + 8), bounds.maxX - tagW - 8)
-            let tagY = min(guide.rect.maxY + 4, bounds.maxY - tagH - 8)
+            let maxTagY = bounds.maxY - max(8, topSafeInset + 6) - tagH
+            let tagY = min(guide.rect.maxY + 4, maxTagY)
             let tagRect = NSRect(x: tagX, y: tagY, width: tagW, height: tagH)
             let tagBg = NSBezierPath(roundedRect: tagRect, xRadius: 5, yRadius: 5)
             (outOfBounds ? NSColor.systemOrange.withAlphaComponent(0.92) : NSColor.systemTeal.withAlphaComponent(0.88)).setFill()
@@ -486,12 +502,13 @@ final class SelectionView: NSView {
         ]
         let tipSize = tip.size(withAttributes: tipAttrs)
         let padH: CGFloat = 16, padV: CGFloat = 8
-        let pillW = tipSize.width + padH * 2
+        let pillW = min(max(120, bounds.width - 32), tipSize.width + padH * 2)
         let pillH = tipSize.height + padV * 2
-        let pillRect = NSRect(x: (bounds.width - pillW) / 2, y: bounds.height - pillH - 28, width: pillW, height: pillH)
+        let topMargin = max(28, topSafeInset + 12)
+        let pillRect = NSRect(x: (bounds.width - pillW) / 2, y: bounds.height - pillH - topMargin, width: pillW, height: pillH)
         let tipBg = NSBezierPath(roundedRect: pillRect, xRadius: pillH / 2, yRadius: pillH / 2)
         NSColor.black.withAlphaComponent(0.76).setFill(); tipBg.fill()
         NSColor.white.withAlphaComponent(0.22).setStroke(); tipBg.lineWidth = 0.5; tipBg.stroke()
-        tip.draw(at: NSPoint(x: pillRect.minX + padH, y: pillRect.minY + padV), withAttributes: tipAttrs)
+        tip.draw(in: NSRect(x: pillRect.minX + padH, y: pillRect.minY + padV, width: pillW - padH * 2, height: tipSize.height + 2), withAttributes: tipAttrs)
     }
 }

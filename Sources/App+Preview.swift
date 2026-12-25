@@ -26,14 +26,18 @@ private var previewTempDragURL: URL?
 private var previewTempDragVersion: UInt64 = 0
 private var previewTempDragCachedVersion: UInt64 = 0
 private var previewTempDragTask: Task<Void, Never>?
+private var previewLastPreparedDragToken: UInt64 = 0
+private var previewLastPreparedDragSegment: Int = 0
+private var previewLastPreparedDragIsFullPDF = false
 
-/// 预览窗口原生快捷键支持（⌘C 复制、⌘S 保存、⌘Z 撤销打码、⌘+/⌘-/⌘0 缩放、←/→ 切段、Esc 暂存关闭）。
+/// 预览窗口原生快捷键支持（⌘C 复制、⌘S 保存、⌘Z 撤销打码、⌘+/⌘-/⌘0 缩放、←/→ 切段、两级 Esc 退工具/暂存关闭）。
 private final class PreviewPanel: NSPanel {
     var onCopy: (() -> Void)?
     var onUndo: (() -> Void)?
     var onZoomStep: ((Int) -> Void)?
     var onZoomReset: (() -> Void)?
     var onSegmentStep: ((Int) -> Void)?
+    var onEscapeStep: (() -> Bool)?
     var onEscapeClose: (() -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -61,6 +65,7 @@ private final class PreviewPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if onEscapeStep?() == true { return }
         onEscapeClose?()
         orderOut(nil)
     }
@@ -83,6 +88,9 @@ final class PreviewCanvasView: NSView {
 
     var trimMode = false { didSet { rebuildOverlayLayers() } }
     var mosaicMode = false { didSet { rebuildOverlayLayers() } }
+    var isInteractionEnabled = true
+    var canTrimTop = true { didSet { rebuildOverlayLayers() } }
+    var canTrimBottom = true { didSet { rebuildOverlayLayers() } }
 
     /// 归一化（0...0.45）的顶部与底部裁剪比例（均以图片顶/底边缘向内计算）。
     var topTrimRatio: CGFloat = 0 { didSet { rebuildOverlayLayers() } }
@@ -90,6 +98,7 @@ final class PreviewCanvasView: NSView {
     /// 归一化（0...1，左上原点）的马赛克区域列表，缩放不变形且与导出坐标一致。
     var mosaicRects: [CGRect] = [] { didSet { rebuildOverlayLayers() } }
     var onEditChanged: (() -> Void)?
+    var onLockedTrimTapped: ((String) -> Void)?
 
     private var dragAction: DragAction = .none
     private var mosaicStart: NSPoint = .zero
@@ -139,8 +148,8 @@ final class PreviewCanvasView: NSView {
     }
 
     func applyEdits(_ edits: SegmentEdits) {
-        topTrimRatio = edits.topTrimRatio
-        bottomTrimRatio = edits.bottomTrimRatio
+        topTrimRatio = canTrimTop ? edits.topTrimRatio : 0
+        bottomTrimRatio = canTrimBottom ? edits.bottomTrimRatio : 0
         mosaicRects = edits.mosaicRects
         activeMosaicRect = nil
         dragAction = .none
@@ -159,18 +168,27 @@ final class PreviewCanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isInteractionEnabled else { return }
         let p = convert(event.locationInWindow, from: nil)
         guard bounds.width > 1, bounds.height > 1 else { return }
 
         if trimMode {
             let topLineY = (1 - topTrimRatio) * bounds.height
             let bottomLineY = bottomTrimRatio * bounds.height
-            if abs(p.y - topLineY) <= 16 {
-                dragAction = .trimTop
+            if abs(p.y - topLineY) <= 18 {
+                if canTrimTop {
+                    dragAction = .trimTop
+                } else {
+                    onLockedTrimTapped?("多段接缝已锁定防断层，仅首段可裁切顶部")
+                }
                 return
             }
-            if abs(p.y - bottomLineY) <= 16 {
-                dragAction = .trimBottom
+            if abs(p.y - bottomLineY) <= 18 {
+                if canTrimBottom {
+                    dragAction = .trimBottom
+                } else {
+                    onLockedTrimTapped?("多段接缝已锁定防断层，仅末段可裁切底部")
+                }
                 return
             }
         }
@@ -327,21 +345,29 @@ final class PreviewCanvasView: NSView {
         }
         if trimMode {
             let totalPx = cgImage?.height ?? 0
-            let addTrimHandle: (CGFloat, String) -> Void = { y, text in
+            let addTrimHandle: (CGFloat, String, Bool) -> Void = { y, text, unlocked in
+                let lineColor = unlocked ? NSColor.controlAccentColor : NSColor.secondaryLabelColor.withAlphaComponent(0.55)
                 let bar = CALayer()
                 bar.frame = CGRect(x: 0, y: y - 1, width: self.bounds.width, height: 2)
-                bar.backgroundColor = NSColor.controlAccentColor.cgColor
+                bar.backgroundColor = lineColor.cgColor
                 rootLayer.addSublayer(bar)
 
-                let badge = self.makeBadgeLayer(text: text, bgColor: .controlAccentColor, textColor: .white, origin: .zero)
+                let badgeBg = unlocked ? NSColor.controlAccentColor : NSColor.black.withAlphaComponent(0.68)
+                let badge = self.makeBadgeLayer(text: text, bgColor: badgeBg, textColor: .white, origin: .zero)
                 badge.frame.origin = CGPoint(
                     x: (self.bounds.width - badge.frame.width) / 2,
                     y: min(max(2, y - badge.frame.height / 2), self.bounds.height - badge.frame.height - 2)
                 )
                 rootLayer.addSublayer(badge)
             }
-            addTrimHandle(topLineY, "↕ 裁切顶部 (\(Int((topTrimRatio * CGFloat(totalPx)).rounded())) px)")
-            addTrimHandle(bottomLineY, "↕ 裁切底部 (\(Int((bottomTrimRatio * CGFloat(totalPx)).rounded())) px)")
+            let topLabel = canTrimTop
+                ? "↕ 裁切顶部 (\(Int((topTrimRatio * CGFloat(totalPx)).rounded())) px)"
+                : "接缝已锁定（仅首段可裁顶）"
+            let bottomLabel = canTrimBottom
+                ? "↕ 裁切底部 (\(Int((bottomTrimRatio * CGFloat(totalPx)).rounded())) px)"
+                : "接缝已锁定（仅末段可裁底）"
+            addTrimHandle(topLineY, topLabel, canTrimTop)
+            addTrimHandle(bottomLineY, bottomLabel, canTrimBottom)
         }
     }
 }
@@ -366,6 +392,7 @@ private final class DragGripDotsView: NSView {
 /// 底栏新版原生「拖到其他应用」拖拽手柄：带抓手圆点、实时长图迷你缩略图、小手光标与单击引导 Popover。
 final class DragExportChip: NSView, NSDraggingSource {
     var onPrepareDragFile: (() -> URL?)?
+    var onDragCompleted: (() -> Void)?
     var isDragEnabled = true {
         didSet {
             alphaValue = isDragEnabled ? 1.0 : 0.45
@@ -436,6 +463,10 @@ final class DragExportChip: NSView, NSDraggingSource {
         thumbnailImage = image
         thumbView.image = image
         updateColors()
+    }
+
+    func setTitle(_ text: String) {
+        label.stringValue = text
     }
 
     override func layout() {
@@ -537,6 +568,9 @@ final class DragExportChip: NSView, NSDraggingSource {
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
         didStartDrag = false
         NSCursor.arrow.set()
+        if operation != [] {
+            onDragCompleted?()
+        }
     }
 
     private func showGuidePopover() {
@@ -862,13 +896,90 @@ extension App: NSWindowDelegate {
     func updatePreviewSaveButtonTitle() {
         let fmt = exportFormat.shortLabel
         let count = segmentCount
-        let prefix = lastCaptureSaved ? "再次保存" : "保存"
+        let prefix = deliveryState == .saved ? "再次保存" : "保存"
         if exportFormat == .pdf {
             previewSaveButton?.title = "\(prefix) PDF…"
         } else {
             previewSaveButton?.title = count > 1 ? "\(prefix) \(count) 段 \(fmt)…" : "\(prefix) \(fmt)…"
         }
         previewFormatPopup?.selectItem(withTag: exportFormat == .jpeg ? 0 : (exportFormat == .png ? 1 : 2))
+        updatePreviewDragChipLabel()
+    }
+
+    func updatePreviewDragChipLabel() {
+        let count = segmentCount
+        if exportFormat == .pdf {
+            previewDragChip?.setTitle(count > 1 ? "拖出完整 PDF" : "拖出 PDF")
+            previewDragChip?.toolTip = count > 1
+                ? "按住拖到微信、飞书或桌面，直接导出合并后的多页 PDF"
+                : "按住拖到微信、飞书或桌面，直接导出多页 PDF"
+        } else if count > 1 {
+            previewDragChip?.setTitle("拖出第 \(currentSegmentIndex + 1)/\(count) 段")
+            previewDragChip?.toolTip = "按住拖出当前第 \(currentSegmentIndex + 1) 段 \(exportFormat.shortLabel) 图片"
+        } else {
+            previewDragChip?.setTitle("拖到其他应用")
+            previewDragChip?.toolTip = "按住不放，拖到微信、飞书、Notion 或桌面直接发图"
+        }
+    }
+
+    func markSegmentDelivered(_ index: Int) {
+        deliveredSegments.insert(index)
+        if deliveryState != .saved && (segmentCount <= 1 || deliveredSegments.count >= segmentCount) {
+            deliveryState = .delivered
+        }
+        updatePreviewMetaLabels()
+        buildStatusMenu()
+    }
+
+    func markAllSegmentsDelivered(asSaved: Bool = false) {
+        if segmentCount > 0 {
+            deliveredSegments = Set(0..<segmentCount)
+        }
+        if asSaved {
+            deliveryState = .saved
+        } else if deliveryState != .saved {
+            deliveryState = .delivered
+        }
+        updatePreviewSaveButtonTitle()
+        updatePreviewMetaLabels()
+        buildStatusMenu()
+    }
+
+    func retainTempDragFile(_ url: URL) {
+        if !recentTempDragURLs.contains(url) {
+            recentTempDragURLs.append(url)
+        }
+        // 保留最近 12 个已拖出或预编码临时文件，防止微信/飞书异步读盘期间切段或重截导致源文件被删。
+        while recentTempDragURLs.count > 12 {
+            let oldest = recentTempDragURLs.removeFirst()
+            if oldest != previewTempDragURL {
+                try? FileManager.default.removeItem(at: oldest)
+            }
+        }
+    }
+
+    func sanitizedEdits(for index: Int, count: Int, from map: [Int: SegmentEdits]) -> SegmentEdits {
+        var edit = map[index] ?? SegmentEdits()
+        if count > 1 {
+            if index > 0 { edit.topTrimRatio = 0 }
+            if index + 1 < count { edit.bottomTrimRatio = 0 }
+        }
+        return edit
+    }
+
+    func targetPreviewScreen() -> NSScreen? {
+        if !captureScreenFrame.isEmpty {
+            let center = NSPoint(x: captureScreenFrame.midX, y: captureScreenFrame.midY)
+            if let hit = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+                return hit
+            }
+            if let overlap = NSScreen.screens.first(where: { $0.frame.intersects(captureScreenFrame) }) {
+                return overlap
+            }
+        }
+        return NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
     }
 
     private func previewCanvasColor() -> NSColor {
@@ -903,31 +1014,44 @@ extension App: NSWindowDelegate {
         } else {
             previewSizeLabel?.stringValue = "\(img.width) × \(effH) px\(editSuffix)"
         }
-        if lastCaptureSaved {
+        switch deliveryState {
+        case .saved:
             previewReasonLabel?.stringValue = "✓ 已保存 · 仍可继续复制或拖拽"
-        } else {
-            let reasonText = stopReason.isEmpty ? "截取完成" : stopReason
-            previewReasonLabel?.stringValue = reasonText
-            previewReasonLabel?.toolTip = reasonText
+            previewReasonLabel?.toolTip = previewReasonLabel?.stringValue
+        case .delivered:
+            previewReasonLabel?.stringValue = "✓ 已复制/拖出 · 仍可保存为文件"
+            previewReasonLabel?.toolTip = previewReasonLabel?.stringValue
+        case .unexported:
+            if count > 1 && !deliveredSegments.isEmpty {
+                let text = "已导出 \(deliveredSegments.count)/\(count) 段 · 其余分段待导出"
+                previewReasonLabel?.stringValue = text
+                previewReasonLabel?.toolTip = text
+            } else {
+                let reasonText = stopReason.isEmpty ? "截取完成" : stopReason
+                previewReasonLabel?.stringValue = reasonText
+                previewReasonLabel?.toolTip = reasonText
+            }
         }
         previewUndoButton?.isHidden = canvas.mosaicRects.isEmpty
     }
 
     @objc func showPreview() {
         guard hasCapture, segmentCount > 0 else { return }
+        let targetScreen = targetPreviewScreen()
+        let visibleFrame = targetScreen?.visibleFrame
         if previewWindow == nil {
-            let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             let width: CGFloat, height: CGFloat
             if let vf = visibleFrame {
-                width = max(680, min(840, vf.width - 40)); height = max(480, min(840, vf.height - 40))
+                width = max(680, min(880, vf.width - 40))
+                height = max(480, min(1020, vf.height - 48))
             } else {
-                width = 800; height = 780
+                width = 820; height = 820
             }
             let panel = PreviewPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             panel.title = "截图预览"
             panel.toolbarStyle = .unified
             panel.isReleasedWhenClosed = false
-            panel.minSize = NSSize(width: min(640, width), height: min(460, height))
+            panel.minSize = NSSize(width: min(680, width), height: min(460, height))
             panel.delegate = self
             panel.onCopy = { [weak self] in self?.copyToClipboard() }
             panel.onUndo = { [weak self] in
@@ -937,6 +1061,17 @@ extension App: NSWindowDelegate {
             panel.onZoomStep = { [weak self] delta in self?.stepPreviewZoom(delta) }
             panel.onZoomReset = { [weak self] in self?.setPreviewZoom(.fitWidth) }
             panel.onSegmentStep = { [weak self] delta in self?.stepPreviewSegment(delta) }
+            panel.onEscapeStep = { [weak self] in
+                guard self != nil, let canvas = previewCanvas else { return false }
+                if canvas.trimMode || canvas.mosaicMode {
+                    canvas.trimMode = false
+                    canvas.mosaicMode = false
+                    previewTrimButton?.state = .off
+                    previewMosaicButton?.state = .off
+                    return true
+                }
+                return false
+            }
             panel.onEscapeClose = { [weak self] in self?.notifyPreviewHidden() }
 
             // 1. 构建原生 NSToolbar 顶栏控件
@@ -1017,6 +1152,9 @@ extension App: NSWindowDelegate {
             canvas.onEditChanged = { [weak self] in
                 self?.handlePreviewEditChanged()
             }
+            canvas.onLockedTrimTapped = { [weak self] tip in
+                self?.showToast(tip, symbol: "lock.fill", duration: 2.2)
+            }
             scroll.documentView = canvas
             content.addSubview(scroll)
 
@@ -1043,6 +1181,15 @@ extension App: NSWindowDelegate {
 
             let dragChip = DragExportChip(frame: .zero)
             dragChip.onPrepareDragFile = { [weak self] in self?.prepareTempDragFile() }
+            dragChip.onDragCompleted = { [weak self] in
+                guard let self else { return }
+                guard shouldMarkSaved(saveToken: previewLastPreparedDragToken, currentToken: self.captureSaveToken) else { return }
+                if previewLastPreparedDragIsFullPDF {
+                    self.markAllSegmentsDelivered(asSaved: false)
+                } else {
+                    self.markSegmentDelivered(previewLastPreparedDragSegment)
+                }
+            }
 
             let spacer = NSView()
             spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -1140,6 +1287,13 @@ extension App: NSWindowDelegate {
             return
         }
 
+        if let panel = previewWindow, let vf = visibleFrame, !panel.isVisible {
+            let targetW = max(680, min(880, vf.width - 40))
+            let targetH = max(480, min(1020, vf.height - 48))
+            let newOrigin = NSPoint(x: vf.midX - targetW / 2, y: vf.midY - targetH / 2)
+            panel.setFrame(NSRect(origin: newOrigin, size: NSSize(width: targetW, height: targetH)), display: false)
+        }
+
         previewZoom = .fitWidth
         previewZoomControl?.selectedSegment = 0
         previewSaveButton?.isEnabled = (previewActiveSaveCount == 0)
@@ -1151,9 +1305,6 @@ extension App: NSWindowDelegate {
         updatePreviewSaveButtonTitle()
 
         let clamped = min(max(0, currentSegmentIndex), max(0, segmentCount - 1))
-        let restoredEdits = segmentEdits[clamped] ?? SegmentEdits()
-        previewCanvas?.applyEdits(restoredEdits)
-        previewUndoButton?.isHidden = restoredEdits.mosaicRects.isEmpty
         previewWindow?.contentView?.layoutSubtreeIfNeeded()
         displayPreviewSegment(at: clamped)
         previewWindow?.makeKeyAndOrderFront(nil)
@@ -1161,7 +1312,7 @@ extension App: NSWindowDelegate {
     }
 
     private func syncCurrentSegmentEdits() {
-        guard let canvas = previewCanvas else { return }
+        guard let canvas = previewCanvas, !previewLoadingSegment, previewLoadedSegmentIndex == currentSegmentIndex else { return }
         let edits = canvas.edits
         if edits.isEmpty {
             segmentEdits.removeValue(forKey: currentSegmentIndex)
@@ -1173,12 +1324,13 @@ extension App: NSWindowDelegate {
     private func handlePreviewEditChanged() {
         syncCurrentSegmentEdits()
         captureSaveToken &+= 1
-        if lastCaptureSaved {
-            lastCaptureSaved = false
-            updatePreviewSaveButtonTitle()
-            buildStatusMenu()
+        deliveredSegments.remove(currentSegmentIndex)
+        if deliveryState != .unexported {
+            deliveryState = .unexported
         }
+        updatePreviewSaveButtonTitle()
         updatePreviewMetaLabels()
+        buildStatusMenu()
         scheduleDragFilePrewarm()
     }
 
@@ -1193,12 +1345,19 @@ extension App: NSWindowDelegate {
         notifyPreviewHidden()
     }
 
+    func refreshPreviewDragStateAfterFormatChange() {
+        updatePreviewDragChipLabel()
+        if previewWindow != nil, hasCapture {
+            scheduleDragFilePrewarm()
+        }
+    }
+
     @objc private func previewFormatChanged(_ sender: NSPopUpButton) {
         let tag = sender.selectedTag()
         exportFormat = tag == 1 ? .png : (tag == 2 ? .pdf : .jpeg)
         UserDefaults.standard.set(exportFormat.rawValue, forKey: "exportFormat")
         updatePreviewSaveButtonTitle()
-        scheduleDragFilePrewarm()
+        refreshPreviewDragStateAfterFormatChange()
         buildStatusMenu()
     }
 
@@ -1208,7 +1367,17 @@ extension App: NSWindowDelegate {
         if on {
             previewMosaicButton?.state = .off
             previewCanvas?.mosaicMode = false
-            showToast("拖动图片顶部/底部蓝色裁切线即可修剪头尾", symbol: "scissors", duration: 2.2)
+            let canTop = previewCanvas?.canTrimTop ?? true
+            let canBottom = previewCanvas?.canTrimBottom ?? true
+            if !canTop && !canBottom {
+                showToast("中间分段首尾均为拼接接缝（已锁定防断层），请切至首段或末段裁剪", symbol: "lock.fill", duration: 2.6)
+            } else if !canTop {
+                showToast("末段仅可裁切底部（顶边拼接接缝已锁定防断层）", symbol: "scissors", duration: 2.4)
+            } else if !canBottom {
+                showToast("首段仅可裁切顶部（底边拼接接缝已锁定防断层）", symbol: "scissors", duration: 2.4)
+            } else {
+                showToast("拖动图片顶部/底部蓝色裁切线即可修剪头尾", symbol: "scissors", duration: 2.2)
+            }
         }
     }
 
@@ -1228,7 +1397,14 @@ extension App: NSWindowDelegate {
 
     private func applyPreviewImage(_ image: CGImage, at index: Int) {
         guard let scroll = previewScroll, let canvas = previewCanvas else { return }
+        let count = segmentCount
+        canvas.canTrimTop = (index == 0)
+        canvas.canTrimBottom = (index + 1 >= count)
+        let restoredEdits = sanitizedEdits(for: index, count: count, from: segmentEdits)
         canvas.cgImage = image
+        canvas.applyEdits(restoredEdits)
+        canvas.isInteractionEnabled = true
+        previewUndoButton?.isHidden = restoredEdits.mosaicRects.isEmpty
 
         updatePreviewMetaLabels()
         layoutPreview()
@@ -1281,6 +1457,7 @@ extension App: NSWindowDelegate {
         if index >= 0 && index < sealedSegments.count {
             let seg = sealedSegments[index]
             previewLoadingSegment = true
+            previewCanvas?.isInteractionEnabled = false
             previewCopyButton?.isEnabled = false
             previewDragChip?.isDragEnabled = false
             previewSizeLabel?.stringValue = "第 \(index + 1)/\(count) 段 · \(seg.width) × \(seg.height)（加载中…）"
@@ -1338,9 +1515,7 @@ extension App: NSWindowDelegate {
         let next = min(segmentCount - 1, max(0, currentSegmentIndex + delta))
         if next != currentSegmentIndex {
             syncCurrentSegmentEdits()
-            let nextEdits = segmentEdits[next] ?? SegmentEdits()
-            previewCanvas?.applyEdits(nextEdits)
-            previewUndoButton?.isHidden = nextEdits.mosaicRects.isEmpty
+            // 编辑层在目标分段图像异步解码完成后于 applyPreviewImage 中原子套用，杜绝旧图闪现下一段马赛克。
             displayPreviewSegment(at: next)
         }
     }
@@ -1356,7 +1531,7 @@ extension App: NSWindowDelegate {
         if let mode = PreviewZoom(rawValue: next) { setPreviewZoom(mode) }
     }
 
-    /// 按当前缩放模式重排画布；keepPosition 时尽量保持纵向滚动比例。
+    /// 按当前缩放模式重排画布；引入显示器 backingScaleFactor，使 100% 对应真实 Retina 1:1 像素，且适应宽度不将窄图放大虚化。
     func layoutPreview(keepPosition: Bool = false) {
         guard let scroll = previewScroll, let canvas = previewCanvas,
               let img = canvas.cgImage, img.width > 0, img.height > 0 else { return }
@@ -1366,16 +1541,22 @@ extension App: NSWindowDelegate {
             let range = canvas.frame.height - clip.bounds.height
             fraction = range > 0 ? clip.bounds.origin.y / range : 0
         }
+        let dpr = max(1.0, previewWindow?.backingScaleFactor ?? targetPreviewScreen()?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        let nativeScale = 1.0 / dpr
         let scale: CGFloat
         switch previewZoom {
-        case .fitWidth: scale = max(0.05, (scroll.contentSize.width - 28) / CGFloat(img.width))
-        case .actual: scale = 1
-        case .double: scale = 2
+        case .fitWidth:
+            let fitScale = max(0.05, (scroll.contentSize.width - 28) / CGFloat(img.width))
+            scale = min(nativeScale, fitScale)
+        case .actual:
+            scale = nativeScale
+        case .double:
+            scale = 2.0 / dpr
         }
-        let imgW = CGFloat(img.width) * scale
-        let imgH = CGFloat(img.height) * scale
-        let xOrigin = max(14, (scroll.contentSize.width - imgW) / 2)
-        let yOrigin: CGFloat = imgH < scroll.contentSize.height ? (scroll.contentSize.height - imgH) / 2 : 0
+        let imgW = (CGFloat(img.width) * scale).rounded()
+        let imgH = (CGFloat(img.height) * scale).rounded()
+        let xOrigin: CGFloat = imgW < scroll.contentSize.width ? floor((scroll.contentSize.width - imgW) / 2) : 0
+        let yOrigin: CGFloat = imgH < scroll.contentSize.height ? floor((scroll.contentSize.height - imgH) / 2) : 0
         canvas.frame = CGRect(x: xOrigin, y: yOrigin, width: imgW, height: imgH)
         if keepPosition {
             let range = canvas.frame.height - clip.bounds.height
@@ -1383,6 +1564,11 @@ extension App: NSWindowDelegate {
             clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: y))
             scroll.reflectScrolledClipView(clip)
         }
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        guard notification.object as? NSPanel === previewWindow else { return }
+        layoutPreview(keepPosition: true)
     }
 
     @objc func zoomChanged(_ sender: NSSegmentedControl) {
@@ -1400,7 +1586,8 @@ extension App: NSWindowDelegate {
         stitchSession.reset(); cachedStitchedImage = nil; stopReason = ""
         segmentEdits.removeAll()
         captureSaveToken &+= 1
-        lastCaptureSaved = false
+        deliveryState = .unexported
+        deliveredSegments.removeAll()
         previewLoadToken &+= 1
         previewLoadingSegment = false
         previewLoadedSegmentIndex = nil
@@ -1408,10 +1595,8 @@ extension App: NSWindowDelegate {
         previewTempDragTask = nil
         previewTempDragVersion &+= 1
         previewTempDragCachedVersion = 0
-        if let dragURL = previewTempDragURL {
-            try? FileManager.default.removeItem(at: dragURL)
-            previewTempDragURL = nil
-        }
+        // 不立即删除已拖出的临时文件，交由 recentTempDragURLs 延迟淘汰与退出时统一清理，防止接收端异步读盘落空。
+        previewTempDragURL = nil
         previewDragChip?.isDragEnabled = true
         previewDragChip?.updateThumbnail(nil)
         previewCanvas?.cgImage = nil
@@ -1436,31 +1621,75 @@ extension App: NSWindowDelegate {
         discard()
     }
 
-    /// 后台防抖预编码拖拽临时文件，避免开始拖动瞬间阻塞主线程造成掉帧。
+    /// 后台防抖预编码拖拽临时文件，避免开始拖动瞬间阻塞主线程造成掉帧；支持真实单段/多段 PDF 导出。
     private func scheduleDragFilePrewarm() {
         previewTempDragVersion &+= 1
         let version = previewTempDragVersion
         previewTempDragTask?.cancel()
         guard !previewLoadingSegment, previewLoadedSegmentIndex == currentSegmentIndex,
               let base = previewCanvas?.cgImage else { return }
-        let topR = previewCanvas?.topTrimRatio ?? 0
-        let botR = previewCanvas?.bottomTrimRatio ?? 0
-        let mos = previewCanvas?.mosaicRects ?? []
-        let fmt: ExportFormat = exportFormat == .pdf ? .jpeg : exportFormat
+        syncCurrentSegmentEdits()
+        let count = segmentCount
+        let segIdx = currentSegmentIndex
+        let saveTok = captureSaveToken
+        let fmt = exportFormat
+        // 超多段（>3 段）PDF 体积大，留到实际起拖时按需流式生成，避免每次打码都在后台全量解码写盘。
+        if fmt == .pdf && count > 3 { return }
+
+        let editsSnapshot = segmentEdits
+        let curEdit = sanitizedEdits(for: segIdx, count: count, from: editsSnapshot)
+        let sealedSnapshot = sealedSegments
+        let tailSnapshot = (fmt == .pdf && count > 1 && !stitcher.isEmpty) ? stitchImage() : nil
 
         previewTempDragTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: 260_000_000)
             guard !Task.isCancelled else { return }
-            guard let finalImg = renderEditedImage(base, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos) else { return }
             let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+            let suffix = (fmt != .pdf && count > 1) ? String(format: "_%02d", segIdx + 1) : ""
+            let uniqueTag = String(UUID().uuidString.prefix(4))
             let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("LongScreencap \(formatter.string(from: Date())).\(fmt.fileExtension)")
-            guard encodeImage(finalImg, format: fmt, to: url) else { return }
-            await MainActor.run {
+                .appendingPathComponent("LongScreencap \(formatter.string(from: Date()))\(suffix)-\(uniqueTag).\(fmt.fileExtension)")
+
+            let ok: Bool
+            if fmt == .pdf && count > 1 {
+                let expectedCount = sealedSnapshot.count + (tailSnapshot == nil ? 0 : 1)
+                guard expectedCount == count else { return }
+                ok = encodeMultiPagePDFStreaming(segmentCount: expectedCount, to: url) { idx in
+                    var segEdit = editsSnapshot[idx] ?? SegmentEdits()
+                    if idx > 0 { segEdit.topTrimRatio = 0 }
+                    if idx + 1 < expectedCount { segEdit.bottomTrimRatio = 0 }
+                    let rawImg: CGImage?
+                    if idx < sealedSnapshot.count {
+                        if let src = CGImageSourceCreateWithURL(sealedSnapshot[idx].fileURL as CFURL, nil) {
+                            rawImg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+                        } else {
+                            rawImg = nil
+                        }
+                    } else {
+                        rawImg = tailSnapshot
+                    }
+                    guard let rawImg else { return nil }
+                    return segEdit.isEmpty
+                        ? rawImg
+                        : renderEditedImage(rawImg, topTrimRatio: segEdit.topTrimRatio, bottomTrimRatio: segEdit.bottomTrimRatio, mosaicRects: segEdit.mosaicRects)
+                }
+            } else {
+                guard let finalImg = renderEditedImage(base, topTrimRatio: curEdit.topTrimRatio, bottomTrimRatio: curEdit.bottomTrimRatio, mosaicRects: curEdit.mosaicRects) else { return }
+                ok = encodeImage(finalImg, format: fmt, to: url)
+            }
+            guard ok else { return }
+            await MainActor.run { [weak self] in
+                guard let self else {
+                    try? FileManager.default.removeItem(at: url)
+                    return
+                }
                 if version == previewTempDragVersion {
-                    if let old = previewTempDragURL, old != url { try? FileManager.default.removeItem(at: old) }
                     previewTempDragURL = url
                     previewTempDragCachedVersion = version
+                    previewLastPreparedDragToken = saveTok
+                    previewLastPreparedDragSegment = segIdx
+                    previewLastPreparedDragIsFullPDF = (fmt == .pdf)
+                    self.retainTempDragFile(url)
                 } else {
                     try? FileManager.default.removeItem(at: url)
                 }
@@ -1468,30 +1697,71 @@ extension App: NSWindowDelegate {
         }
     }
 
-    /// 为原生「拖到其他应用」返回临时图片文件：优先命中后台预编码缓存，零卡顿起拖。
+    /// 为原生「拖到其他应用」返回临时文件：优先命中后台预编码缓存，支持真实单/多段 PDF 与当前分段图片。
     private func prepareTempDragFile() -> URL? {
         guard !previewLoadingSegment, previewLoadedSegmentIndex == currentSegmentIndex else {
             showToast("分段加载中，请稍候再拖拽", symbol: "hourglass")
             return nil
         }
+        syncCurrentSegmentEdits()
+        let count = segmentCount
+        let segIdx = currentSegmentIndex
+        let fmt = exportFormat
         if previewTempDragCachedVersion == previewTempDragVersion,
            let cached = previewTempDragURL,
            FileManager.default.fileExists(atPath: cached.path) {
+            previewLastPreparedDragToken = captureSaveToken
+            previewLastPreparedDragSegment = segIdx
+            previewLastPreparedDragIsFullPDF = (fmt == .pdf)
+            retainTempDragFile(cached)
             return cached
         }
-        guard let base = previewCanvas?.cgImage ?? stitchImage() else { return nil }
-        let topR = previewCanvas?.topTrimRatio ?? 0
-        let botR = previewCanvas?.bottomTrimRatio ?? 0
-        let mos = previewCanvas?.mosaicRects ?? []
-        guard let finalImg = renderEditedImage(base, topTrimRatio: topR, bottomTrimRatio: botR, mosaicRects: mos) else { return nil }
-        let fmt: ExportFormat = exportFormat == .pdf ? .jpeg : exportFormat
+
         let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let suffix = (fmt != .pdf && count > 1) ? String(format: "_%02d", segIdx + 1) : ""
+        let uniqueTag = String(UUID().uuidString.prefix(4))
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("LongScreencap \(formatter.string(from: Date())).\(fmt.fileExtension)")
-        guard encodeImage(finalImg, format: fmt, to: url) else { return nil }
-        if let old = previewTempDragURL, old != url { try? FileManager.default.removeItem(at: old) }
+            .appendingPathComponent("LongScreencap \(formatter.string(from: Date()))\(suffix)-\(uniqueTag).\(fmt.fileExtension)")
+
+        let editsSnapshot = segmentEdits
+        if fmt == .pdf && count > 1 {
+            let sealedSnapshot = sealedSegments
+            let tailImage = stitcher.isEmpty ? nil : stitchImage()
+            let expectedCount = sealedSnapshot.count + (tailImage == nil ? 0 : 1)
+            guard expectedCount == count else { return nil }
+            let ok = encodeMultiPagePDFStreaming(segmentCount: expectedCount, to: url) { idx in
+                var segEdit = editsSnapshot[idx] ?? SegmentEdits()
+                if idx > 0 { segEdit.topTrimRatio = 0 }
+                if idx + 1 < expectedCount { segEdit.bottomTrimRatio = 0 }
+                let rawImg: CGImage?
+                if idx < sealedSnapshot.count {
+                    if let src = CGImageSourceCreateWithURL(sealedSnapshot[idx].fileURL as CFURL, nil) {
+                        rawImg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+                    } else {
+                        rawImg = nil
+                    }
+                } else {
+                    rawImg = tailImage
+                }
+                guard let rawImg else { return nil }
+                return segEdit.isEmpty
+                    ? rawImg
+                    : renderEditedImage(rawImg, topTrimRatio: segEdit.topTrimRatio, bottomTrimRatio: segEdit.bottomTrimRatio, mosaicRects: segEdit.mosaicRects)
+            }
+            guard ok else { return nil }
+        } else {
+            guard let base = previewCanvas?.cgImage ?? stitchImage() else { return nil }
+            let curEdit = sanitizedEdits(for: segIdx, count: count, from: editsSnapshot)
+            guard let finalImg = renderEditedImage(base, topTrimRatio: curEdit.topTrimRatio, bottomTrimRatio: curEdit.bottomTrimRatio, mosaicRects: curEdit.mosaicRects),
+                  encodeImage(finalImg, format: fmt, to: url) else { return nil }
+        }
+
         previewTempDragURL = url
         previewTempDragCachedVersion = previewTempDragVersion
+        previewLastPreparedDragToken = captureSaveToken
+        previewLastPreparedDragSegment = segIdx
+        previewLastPreparedDragIsFullPDF = (fmt == .pdf)
+        retainTempDragFile(url)
         return url
     }
 
@@ -1503,10 +1773,12 @@ extension App: NSWindowDelegate {
             return
         }
         syncCurrentSegmentEdits()
-        let idx = min(max(0, currentSegmentIndex), max(0, segmentCount - 1))
-        let isMulti = segmentCount > 1
+        let count = segmentCount
+        let idx = min(max(0, currentSegmentIndex), max(0, count - 1))
+        let isMulti = count > 1
         let defaultTitle = isMulti ? "复制本段" : "复制"
-        let segEdit = segmentEdits[idx] ?? SegmentEdits()
+        let copyToken = captureSaveToken
+        let segEdit = sanitizedEdits(for: idx, count: count, from: segmentEdits)
         let topR = segEdit.topTrimRatio
         let botR = segEdit.bottomTrimRatio
         let mos = segEdit.mosaicRects
@@ -1552,6 +1824,9 @@ extension App: NSWindowDelegate {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setData(pngData, forType: .png)
+                    if shouldMarkSaved(saveToken: copyToken, currentToken: self.captureSaveToken) {
+                        self.markSegmentDelivered(idx)
+                    }
                     let label = isMulti ? "第 \(idx + 1) 段（\(finalW) × \(finalH)）" : "\(finalW) × \(finalH)"
                     Log.write("copied \(label) to clipboard (\(pngData.count) bytes)")
                     self.setStatus("已复制 \(label) 到剪贴板")
@@ -1647,11 +1922,8 @@ extension App: NSWindowDelegate {
                     if ok, let finalImg {
                         Log.write("saved \(finalImg.width)x\(finalImg.height) \(chosenFormat.shortLabel) to \(url.lastPathComponent)")
                         if shouldMarkSaved(saveToken: saveToken, currentToken: self.captureSaveToken) {
-                            self.lastCaptureSaved = true
+                            self.markAllSegmentsDelivered(asSaved: true)
                             self.setStatus("已保存 \(finalImg.width) × \(finalImg.height) \(chosenFormat.shortLabel)")
-                            self.updatePreviewSaveButtonTitle()
-                            self.updatePreviewMetaLabels()
-                            self.buildStatusMenu()
                         }
                         // 保存后不强制销毁预览，允许用户顺手继续复制或拖拽；提供可点击的「在 Finder 中显示」。
                         self.showToast("已保存 \(url.lastPathComponent)", symbol: "checkmark.circle.fill", duration: 4.5, actionTitle: "在 Finder 中显示") {
@@ -1702,7 +1974,9 @@ extension App: NSWindowDelegate {
             setStatus("正在导出多页 PDF…")
             Task.detached(priority: .userInitiated) {
                 let ok = encodeMultiPagePDFStreaming(segmentCount: expectedCount, to: baseURL) { idx in
-                    let segEdit = editsSnapshot[idx] ?? SegmentEdits()
+                    var segEdit = editsSnapshot[idx] ?? SegmentEdits()
+                    if idx > 0 { segEdit.topTrimRatio = 0 }
+                    if idx + 1 < expectedCount { segEdit.bottomTrimRatio = 0 }
                     let rawImg: CGImage?
                     if idx < sealedSnapshot.count {
                         let seg = sealedSnapshot[idx]
@@ -1724,11 +1998,8 @@ extension App: NSWindowDelegate {
                     previewSaveButton?.isEnabled = (previewActiveSaveCount == 0)
                     if ok {
                         if shouldMarkSaved(saveToken: saveToken, currentToken: self.captureSaveToken) {
-                            self.lastCaptureSaved = true
+                            self.markAllSegmentsDelivered(asSaved: true)
                             self.setStatus("已导出多页 PDF（总高 \(totalH) px）")
-                            self.updatePreviewSaveButtonTitle()
-                            self.updatePreviewMetaLabels()
-                            self.buildStatusMenu()
                         }
                         self.showToast("已保存 \(baseURL.lastPathComponent)", symbol: "checkmark.circle.fill", duration: 4.5, actionTitle: "在 Finder 中显示") {
                             NSWorkspace.shared.activateFileViewerSelecting([baseURL])
@@ -1785,7 +2056,9 @@ extension App: NSWindowDelegate {
                     group.addTask {
                         switch job {
                         case let .sealed(i, srcURL, dest):
-                            let segEdit = editsSnapshot[i] ?? SegmentEdits()
+                            var segEdit = editsSnapshot[i] ?? SegmentEdits()
+                            if i > 0 { segEdit.topTrimRatio = 0 }
+                            if i + 1 < count { segEdit.bottomTrimRatio = 0 }
                             let needsEdit = !segEdit.isEmpty
                             if chosenFormat == .png && !needsEdit {
                                 let fm = FileManager.default
@@ -1805,7 +2078,9 @@ extension App: NSWindowDelegate {
                                 return encodeImage(finalImg, format: chosenFormat, to: dest) ? (i, dest) : (i, nil)
                             }
                         case let .tail(i, img, dest):
-                            let segEdit = editsSnapshot[i] ?? SegmentEdits()
+                            var segEdit = editsSnapshot[i] ?? SegmentEdits()
+                            if i > 0 { segEdit.topTrimRatio = 0 }
+                            if i + 1 < count { segEdit.bottomTrimRatio = 0 }
                             let needsEdit = !segEdit.isEmpty
                             guard let finalImg = needsEdit
                                 ? renderEditedImage(img, topTrimRatio: segEdit.topTrimRatio, bottomTrimRatio: segEdit.bottomTrimRatio, mosaicRects: segEdit.mosaicRects)
@@ -1839,11 +2114,8 @@ extension App: NSWindowDelegate {
                 if finalOK && !finalURLs.isEmpty {
                     Log.write("saved \(finalURLs.count) segmented \(chosenFormat.shortLabel)s (totalHeight=\(totalH)) to \(dir.path)")
                     if shouldMarkSaved(saveToken: saveToken, currentToken: self.captureSaveToken) {
-                        self.lastCaptureSaved = true
+                        self.markAllSegmentsDelivered(asSaved: true)
                         self.setStatus("已保存 \(finalURLs.count) 张分段 \(chosenFormat.shortLabel)（总高 \(totalH) px）")
-                        self.updatePreviewSaveButtonTitle()
-                        self.updatePreviewMetaLabels()
-                        self.buildStatusMenu()
                     }
                     self.showToast("已保存 \(finalURLs.count) 张分段 \(chosenFormat.shortLabel)", symbol: "checkmark.circle.fill", duration: 4.5, actionTitle: "在 Finder 中显示") {
                         NSWorkspace.shared.activateFileViewerSelecting(finalURLs)

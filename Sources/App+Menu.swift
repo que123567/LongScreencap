@@ -279,13 +279,18 @@ extension App: NSMenuDelegate {
         permissionPanel = panel
     }
 
-    // 截取中或已有未保存结果时，退出前弹确认；已保存的结果不再打扰。
+    // 截取中或已有未导出结果时，退出前弹确认；已保存或已复制/拖出的结果不再打扰。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let title: String, detail: String
         if capturing || stopping {
             title = "正在截取长截图"; detail = "退出将丢弃当前进度，确定退出？"
         } else if hasUnsavedCapture {
-            title = "截图尚未保存"; detail = "退出将丢弃已截取的图片，确定退出？"
+            title = "截图尚未导出或保存"
+            if segmentCount > 1 && !deliveredSegments.isEmpty {
+                detail = "共 \(segmentCount) 段截图仅导出了 \(deliveredSegments.count) 段，退出将丢弃其余分段，确定退出？"
+            } else {
+                detail = "退出将丢弃已截取的图片，确定退出？"
+            }
         } else {
             return .terminateNow
         }
@@ -320,7 +325,19 @@ extension App: NSMenuDelegate {
             return "截取中 · \(totalHeight) px · Esc 完成"
         }
         if hasCapture {
-            let suffix = lastCaptureSaved ? "已保存" : "未保存"
+            let suffix: String
+            switch deliveryState {
+            case .saved:
+                suffix = "已保存"
+            case .delivered:
+                suffix = "已导出"
+            case .unexported:
+                if segmentCount > 1 && !deliveredSegments.isEmpty {
+                    suffix = "已导出 \(deliveredSegments.count)/\(segmentCount) 段"
+                } else {
+                    suffix = "待导出"
+                }
+            }
             if segmentCount > 1 { return "已截取 \(segmentCount) 段 · 总高 \(overallTotalHeight) px · \(suffix)" }
             return "已截取 \(totalHeight) px · \(suffix)"
         }
@@ -440,7 +457,7 @@ extension App: NSMenuDelegate {
 
     /// 重建时创建新控件，避免旧菜单销毁时移走复用控件，留下空白。
     func buildStatusMenu() {
-        item.button?.image = menuBarIcon(capturing: capturing, hasUnsaved: hasUnsavedCapture)
+        updateMenuBarIconState()
         let menu = NSMenu(); menu.autoenablesItems = false; menu.delegate = self
         let header = NSMenuItem.sectionHeader(title: statusMenuHeader())
         statusHeader = header; menu.addItem(header)
@@ -663,13 +680,65 @@ extension App: NSMenuDelegate {
         }
         UserDefaults.standard.set(exportFormat.rawValue, forKey: "exportFormat")
         updatePreviewSaveButtonTitle()
+        refreshPreviewDragStateAfterFormatChange()
         buildStatusMenu()
     }
 
+    /// 穿透鼠标事件的菜单栏右上角状态徽章点，让主图标始终保持 `isTemplate = true` 自适应深浅色菜单栏。
+    private final class MenuBarBadgeDotView: NSView {
+        var badgeColor: NSColor? {
+            didSet {
+                isHidden = (badgeColor == nil)
+                needsDisplay = true
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard let color = badgeColor else { return }
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let cutout = isDark ? NSColor.black.withAlphaComponent(0.65) : NSColor.white.withAlphaComponent(0.92)
+            cutout.setFill()
+            NSBezierPath(ovalIn: bounds).fill()
+            color.setFill()
+            NSBezierPath(ovalIn: bounds.insetBy(dx: 1.0, dy: 1.0)).fill()
+        }
+    }
+
+    func updateMenuBarIconState() {
+        guard let btn = item?.button else { return }
+        if btn.image == nil || btn.image?.isTemplate != true {
+            btn.image = menuBarIcon()
+        }
+        let dot: MenuBarBadgeDotView
+        if let existing = menuBadgeView as? MenuBarBadgeDotView {
+            dot = existing
+        } else {
+            let created = MenuBarBadgeDotView(frame: .zero)
+            created.translatesAutoresizingMaskIntoConstraints = false
+            btn.addSubview(created)
+            NSLayoutConstraint.activate([
+                created.widthAnchor.constraint(equalToConstant: 7.2),
+                created.heightAnchor.constraint(equalToConstant: 7.2),
+                created.centerXAnchor.constraint(equalTo: btn.centerXAnchor, constant: 6.2),
+                created.topAnchor.constraint(equalTo: btn.topAnchor, constant: 2.8),
+            ])
+            menuBadgeView = created
+            dot = created
+        }
+        if capturing {
+            dot.badgeColor = .systemRed
+        } else if hasUnsavedCapture {
+            dot.badgeColor = .systemBlue
+        } else {
+            dot.badgeColor = nil
+        }
+    }
+
     func menuBarIcon(capturing active: Bool = false, hasUnsaved: Bool = false) -> NSImage {
-        let showBadge = active || hasUnsaved
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
-            NSColor.labelColor.setStroke()
+            NSColor.black.setStroke()
             let path = NSBezierPath(); path.lineWidth = 1.6; path.lineCapStyle = .round; path.lineJoinStyle = .round
             for points in [[NSPoint(x: 6, y: 16), NSPoint(x: 2, y: 16), NSPoint(x: 2, y: 12)],
                            [NSPoint(x: 12, y: 16), NSPoint(x: 16, y: 16), NSPoint(x: 16, y: 12)],
@@ -680,18 +749,9 @@ extension App: NSMenuDelegate {
                 path.move(to: points[0]); for point in points.dropFirst() { path.line(to: point) }
             }
             path.stroke()
-            if active {
-                // 截图中在右上角点亮实心红点，抬头看菜单栏即知录制状态。
-                NSColor.systemRed.setFill()
-                NSBezierPath(ovalIn: NSRect(x: 12.2, y: 12.2, width: 5.2, height: 5.2)).fill()
-            } else if hasUnsaved {
-                // 有未保存截图暂存于菜单栏时点亮系统蓝点，防止忘记保存。
-                NSColor.systemBlue.setFill()
-                NSBezierPath(ovalIn: NSRect(x: 12.2, y: 12.2, width: 5.2, height: 5.2)).fill()
-            }
             return true
         }
-        image.isTemplate = !showBadge
+        image.isTemplate = true
         return image
     }
 }

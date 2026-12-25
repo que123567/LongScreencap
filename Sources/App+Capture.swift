@@ -48,20 +48,40 @@ extension App {
         selectArea()
     }
 
-    /// 预览窗或菜单栏触发“重截 / 开始新截图”时，若存在 >3000px 未保存长图，先给轻量确认防误丢。
+    /// 统一各新截图入口（⌘⇧9、菜单开始新截图、预览重截、按上次选区重截）的未导出保护逻辑：
+    /// 已复制/拖出/保存的结果直接放行；超过 3000px、多段或已打码裁剪的未导出结果弹出统一确认，允许一键先看预览或放弃重截。
+    func confirmReplaceUndeliveredCaptureIfNeeded(actionTitle: String) -> Bool {
+        guard hasUnsavedCapture else { return true }
+        let needsProtection = overallTotalHeight > 3000 || segmentCount > 1 || hasAnyPreviewEdits
+        guard needsProtection else { return true }
+
+        let previewVisible = (previewWindow?.isVisible == true)
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "当前截图尚未导出或保存"
+        let segDesc = segmentCount > 1 ? "共 \(segmentCount) 段、" : ""
+        let editDesc = hasAnyPreviewEdits ? "（含裁剪/打码编辑）" : ""
+        alert.informativeText = "继续将替换已截取的 \(segDesc)\(overallTotalHeight) px 截图\(editDesc)，确定继续？"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: actionTitle)
+        if !previewVisible {
+            alert.addButton(withTitle: "查看当前截图")
+        }
+        alert.addButton(withTitle: "取消")
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            return true
+        }
+        if !previewVisible && resp == .alertSecondButtonReturn {
+            showPreview()
+        }
+        return false
+    }
+
+    /// 预览窗或菜单栏触发“重截 / 开始新截图”时，对未导出重度成果做统一保护。
     @objc func startNewCaptureWithConfirmation() {
         guard !capturing && !selecting && !stopping else { return }
-        if hasUnsavedCapture && overallTotalHeight > 3000 {
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "当前截图尚未保存"
-            let segDesc = segmentCount > 1 ? "共 \(segmentCount) 段、" : ""
-            alert.informativeText = "重新框选将替换已截取的 \(segDesc)\(overallTotalHeight) px 截图，确定继续？"
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "放弃并重截")
-            alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
+        guard confirmReplaceUndeliveredCaptureIfNeeded(actionTitle: "放弃并重截") else { return }
         startNewCapture()
     }
 
@@ -72,24 +92,14 @@ extension App {
             selectArea()
             return
         }
-        if hasUnsavedCapture {
-            if previewWindow?.isVisible == true { showPreview(); return }
-            if overallTotalHeight > 3000 {
-                NSApp.activate(ignoringOtherApps: true)
-                let alert = NSAlert()
-                alert.messageText = "当前截图尚未保存"
-                alert.informativeText = "按上次选区重截将替换未保存的 \(overallTotalHeight) px 截图，确定继续？"
-                alert.alertStyle = .warning
-                alert.addButton(withTitle: "继续重截")
-                alert.addButton(withTitle: "先看预览")
-                if alert.runModal() != .alertFirstButtonReturn {
-                    showPreview()
-                    return
-                }
-            }
+        guard confirmReplaceUndeliveredCaptureIfNeeded(actionTitle: "继续重截") else { return }
+        if hasCapture {
             clearResult()
-        } else if hasCapture {
-            clearResult()
+        }
+        guard CGPreflightScreenCaptureAccess() else {
+            setStatus("采集画面需要屏幕录制权限，请在系统设置中开启")
+            showPermissionGuide(.screenCapture)
+            return
         }
         guard !automatic || AXIsProcessTrusted() else {
             setStatus("自动滚动需要辅助功能权限，请在系统设置中开启或切为手动滚动")
@@ -121,13 +131,14 @@ extension App {
         guard !capturing && !selecting && !stopping else { return }
         dismissPermissionGuide()
         pendingPermissionSelection = nil
-        if hasUnsavedCapture {
-            // 有未保存截图时先切回预览，避免关窗后再按 ⌘⇧9 静默覆盖。
-            showPreview()
-            return
-        }
+        guard confirmReplaceUndeliveredCaptureIfNeeded(actionTitle: "放弃并新截") else { return }
         if hasCapture {
             clearResult()
+        }
+        guard CGPreflightScreenCaptureAccess() else {
+            setStatus("采集画面需要屏幕录制权限，请在系统设置中开启")
+            showPermissionGuide(.screenCapture)
+            return
         }
         guard !automatic || AXIsProcessTrusted() else {
             setStatus("自动滚动需要辅助功能权限，请在系统设置中开启或切为手动滚动")
@@ -135,7 +146,21 @@ extension App {
             return
         }
         phase = .selecting
-        for screen in NSScreen.screens { showRegionSelector(screen) }
+        let mouseLoc = NSEvent.mouseLocation
+        var activeOverlay: SelectionWindow?
+        for screen in NSScreen.screens {
+            let win = showRegionSelector(screen)
+            if NSMouseInRect(mouseLoc, screen.frame, false) {
+                activeOverlay = win
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if let keyWin = activeOverlay ?? (overlays.first as? SelectionWindow) {
+            keyWin.makeKeyAndOrderFront(nil)
+            if let contentView = keyWin.contentView {
+                keyWin.makeFirstResponder(contentView)
+            }
+        }
     }
 
     /// 同步获取指定屏幕上所有可见普通窗口边界（Cocoa 局部坐标），不触发权限弹窗。
@@ -164,13 +189,26 @@ extension App {
     }
 
     /// 将屏幕坐标换算成窗口内逻辑点；采集完整窗口后再按整数像素裁剪。
-    func showRegionSelector(_ screen: NSScreen) {
-        let overlay = SelectionWindow(contentRect:screen.frame, styleMask:.borderless, backing:.buffered, defer:false)
-        overlay.level = .screenSaver; overlay.isOpaque = false; overlay.backgroundColor = .clear
-        let view = SelectionView(frame:NSRect(origin:.zero,size:screen.frame.size))
+    @discardableResult
+    func showRegionSelector(_ screen: NSScreen) -> SelectionWindow {
+        let overlay = SelectionWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        overlay.level = .screenSaver
+        overlay.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        overlay.isOpaque = false
+        overlay.backgroundColor = .clear
+        let view = SelectionView(frame: NSRect(origin: .zero, size: screen.frame.size))
         view.windowGuides = visibleWindowGuides(for: screen)
         view.initialAutomatic = automatic
+        view.topSafeInset = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
         overlay.contentView = view
+        view.onBecameActiveOverlay = { [weak self, weak view] in
+            guard let self else { return }
+            for win in self.overlays {
+                if let other = win.contentView as? SelectionView, other !== view {
+                    other.clearSelection()
+                }
+            }
+        }
         view.done = { [weak self, weak view] rect in
             guard let self else { return }
             let chosenAutomatic = view?.initialAutomatic ?? self.automatic
@@ -189,8 +227,9 @@ extension App {
             self.phase = .selecting
             self.startCapture(on: screen, localRect: rect, automatic: chosenAutomatic)
         }
-        overlays.append(overlay); NSApp.activate(ignoringOtherApps:true)
-        overlay.makeKeyAndOrderFront(nil); overlay.makeFirstResponder(view)
+        overlays.append(overlay)
+        overlay.orderFrontRegardless()
+        return overlay
     }
 
     func startCapture(on screen: NSScreen, localRect rect: NSRect, automatic useAutomatic: Bool? = nil) {
@@ -446,7 +485,8 @@ extension App {
         stitchSession.reset(); cachedStitchedImage = nil
         segmentEdits.removeAll()
         captureSaveToken &+= 1
-        lastCaptureSaved = false
+        deliveryState = .unexported
+        deliveredSegments.removeAll()
         discardPending = false
         sessionAutomatic = useAutomatic ?? automatic
         let legacyPace = UserDefaults.standard.bool(forKey: AutoScrollPacer.legacyPaceDefaultsKey)
