@@ -11,6 +11,11 @@ struct WindowGuide {
 // 框选覆盖层只处理输入、窗口边界引导与微调绘制，不申请权限或管理采集会话。
 final class SelectionWindow: NSWindow {
     override var canBecomeKey: Bool { true }
+
+    /// 全屏框选遮罩必须严格贴合物理 `screen.frame`，禁止 AppKit 因菜单栏安全区自动下压窗口帧。
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 /// 带 1.0s 自动开滚倒计时进度描边与填充动画的主操作按钮。
@@ -664,6 +669,26 @@ final class SelectionView: NSView {
 
         let outOfBounds = isOutOfBounds
 
+        // 预先计算选区尺寸胶囊位置，避免目标窗口贴近菜单栏顶边时「窗口边界」标签与尺寸胶囊在左上角互相叠压。
+        var precomputedSizePill: (rect: NSRect, text: NSString, attrs: [NSAttributedString.Key: Any], padH: CGFloat, padV: CGFloat)?
+        if !selection.isEmpty {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
+            let sizeStr = outOfBounds
+                ? "\(Int(selection.width)) × \(Int(selection.height)) · 越界"
+                : "\(Int(selection.width)) × \(Int(selection.height))"
+            let sizeText = sizeStr as NSString
+            let textSize = sizeText.size(withAttributes: attrs)
+            let padH: CGFloat = 8, padV: CGFloat = 4
+            let w = textSize.width + padH * 2, h = textSize.height + padV * 2
+            let x = min(max(selection.minX, bounds.minX + 6), bounds.maxX - w - 6)
+            let maxSizeY = bounds.maxY - max(8, topSafeInset + 6) - h
+            let y = selection.maxY + 8 + h <= maxSizeY ? selection.maxY + 8 : max(selection.minY + 8, selection.maxY - h - 8)
+            precomputedSizePill = (NSRect(x: x, y: y, width: w, height: h), sizeText, attrs, padH, padV)
+        }
+
         // 高亮当前目标窗口边界，帮助用户避免跨窗口框选并提示可一键单击选窗。
         if let guide = activeTargetWindow {
             let guidePath = NSBezierPath(roundedRect: guide.rect, xRadius: 8, yRadius: 8)
@@ -681,9 +706,21 @@ final class SelectionView: NSView {
             ]
             let tagSize = tagStr.size(withAttributes: tagAttrs)
             let tagW = tagSize.width + 12, tagH = tagSize.height + 5
-            let tagX = min(max(guide.rect.minX + 8, bounds.minX + 8), bounds.maxX - tagW - 8)
+            var tagX = min(max(guide.rect.minX + 8, bounds.minX + 8), bounds.maxX - tagW - 8)
             let maxTagY = bounds.maxY - max(8, topSafeInset + 6) - tagH
-            let tagY = min(guide.rect.maxY + 4, maxTagY)
+            var tagY = min(guide.rect.maxY + 4, maxTagY)
+            if let sizePill = precomputedSizePill {
+                let candidate = NSRect(x: tagX, y: tagY, width: tagW, height: tagH)
+                if candidate.intersects(sizePill.rect.insetBy(dx: -6, dy: -4)) {
+                    let rightX = sizePill.rect.maxX + 6
+                    if rightX + tagW <= bounds.maxX - 8 {
+                        tagX = rightX
+                        tagY = min(maxTagY, round(sizePill.rect.midY - tagH / 2))
+                    } else {
+                        tagY = max(bounds.minY + 8, sizePill.rect.minY - tagH - 6)
+                    }
+                }
+            }
             let tagRect = NSRect(x: tagX, y: tagY, width: tagW, height: tagH)
             let tagBg = NSBezierPath(roundedRect: tagRect, xRadius: 5, yRadius: 5)
             (outOfBounds ? NSColor.systemOrange.withAlphaComponent(0.92) : NSColor.systemTeal.withAlphaComponent(0.88)).setFill()
@@ -738,25 +775,16 @@ final class SelectionView: NSView {
             }
 
             // 尺寸胶囊（等宽数字，拖动不抖动）
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
-                .foregroundColor: NSColor.white
-            ]
-            let sizeStr = outOfBounds
-                ? "\(Int(selection.width)) × \(Int(selection.height)) · 越界"
-                : "\(Int(selection.width)) × \(Int(selection.height))"
-            let sizeText = sizeStr as NSString
-            let textSize = sizeText.size(withAttributes: attrs)
-            let padH: CGFloat = 8, padV: CGFloat = 4
-            let w = textSize.width + padH * 2, h = textSize.height + padV * 2
-            let x = min(max(selection.minX, bounds.minX + 6), bounds.maxX - w - 6)
-            let maxSizeY = bounds.maxY - max(8, topSafeInset + 6) - h
-            let y = selection.maxY + 8 + h <= maxSizeY ? selection.maxY + 8 : max(selection.minY + 8, selection.maxY - h - 8)
-            let pill = NSBezierPath(roundedRect: NSRect(x: x, y: y, width: w, height: h), xRadius: 6, yRadius: 6)
-            (outOfBounds ? NSColor.systemOrange.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.76)).setFill()
-            pill.fill()
-            NSColor.white.withAlphaComponent(0.22).setStroke(); pill.lineWidth = 0.5; pill.stroke()
-            sizeText.draw(at: NSPoint(x: x + padH, y: y + padV), withAttributes: attrs)
+            if let sizePill = precomputedSizePill {
+                let pill = NSBezierPath(roundedRect: sizePill.rect, xRadius: 6, yRadius: 6)
+                (outOfBounds ? NSColor.systemOrange.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.76)).setFill()
+                pill.fill()
+                NSColor.white.withAlphaComponent(0.22).setStroke(); pill.lineWidth = 0.5; pill.stroke()
+                sizePill.text.draw(
+                    at: NSPoint(x: sizePill.rect.minX + sizePill.padH, y: sizePill.rect.minY + sizePill.padV),
+                    withAttributes: sizePill.attrs
+                )
+            }
         }
 
         // 屏幕顶部居中的半透明黑磨砂胶囊提示条（按刘海/菜单栏安全边距下移）

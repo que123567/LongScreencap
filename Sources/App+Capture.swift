@@ -323,6 +323,7 @@ extension App {
         overlay.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         overlay.isOpaque = false
         overlay.backgroundColor = .clear
+        overlay.setFrame(screen.frame, display: false)
         let view = SelectionView(frame: NSRect(origin: .zero, size: screen.frame.size))
         view.windowGuides = visibleWindowGuides(for: screen)
         view.initialAutomatic = automatic

@@ -97,7 +97,7 @@ struct SegmentEdits: Equatable, Sendable {
     var hudAppSwitchCollapsed = false
     // 按钮栈和缩略图盒高度约束：主操作顶部锚定，缩略图在下方做恒宽末尾跟随。
     var hudButtons: NSStackView!, hudThumbHeight: NSLayoutConstraint?
-    var captureBorderWindow: HUDWindow?
+    var captureBorderWindow: CaptureBorderWindow?
     var captureBorderView: CaptureBorderView?
     var toastWindow: NSPanel?
     var toastTask: Task<Void, Never>?

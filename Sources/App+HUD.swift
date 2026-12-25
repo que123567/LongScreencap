@@ -7,6 +7,18 @@ final class HUDWindow: NSPanel {
     override var canBecomeKey: Bool { false }
 }
 
+/// 像素级对齐目标选区的穿透呼吸框浮层窗口：
+/// 外扩 `innerInset`（24pt）留出外发光与顶部徽章空间时可能越过 `visibleFrame.maxY`（进入菜单栏下方），
+/// 必须原样保留请求帧，禁止 AppKit `constrainFrameRect` 将窗口整体向下推离真实采集区域。
+final class CaptureBorderWindow: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
 /// 采集期间贴在目标选区外缘的呼吸边框视图（鼠标完全穿透，且窗口独立采集永不入镜）。
 final class CaptureBorderView: NSView {
     enum Style { case auto, manual, paused, warning(String) }
@@ -283,18 +295,19 @@ extension App {
         let pad: CGFloat = 24
         let frame = sel.insetBy(dx: -pad, dy: -pad)
         let vf = hudActiveVisibleFrame()
-        let panel = HUDWindow(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = CaptureBorderWindow(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.ignoresMouseEvents = true
         panel.hasShadow = false
+        panel.setFrame(frame, display: false)
 
         let view = CaptureBorderView(frame: NSRect(origin: .zero, size: frame.size))
         view.innerInset = pad
-        view.maxVisibleLocalY = vf.maxY - frame.minY
-        view.minVisibleLocalY = vf.minY - frame.minY
+        view.maxVisibleLocalY = vf.maxY - panel.frame.minY
+        view.minVisibleLocalY = vf.minY - panel.frame.minY
         view.style = sessionAutomatic ? .auto : .manual
         panel.contentView = view
         panel.orderFrontRegardless()
@@ -309,12 +322,12 @@ extension App {
         let pad = view.innerInset
         let frame = sel.insetBy(dx: -pad, dy: -pad)
         let vf = hudActiveVisibleFrame()
-        view.maxVisibleLocalY = vf.maxY - frame.minY
-        view.minVisibleLocalY = vf.minY - frame.minY
         if panel.frame != frame {
             panel.setFrame(frame, display: true)
-            view.needsDisplay = true
         }
+        view.maxVisibleLocalY = vf.maxY - panel.frame.minY
+        view.minVisibleLocalY = vf.minY - panel.frame.minY
+        view.needsDisplay = true
     }
 
     func hideCaptureBorder() {
