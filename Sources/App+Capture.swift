@@ -265,6 +265,7 @@ extension App {
     }
 
     func openSelectionOverlays(prefillRect: NSRect? = nil, prefillScreenID: CGDirectDisplayID? = nil, warning: String? = nil) {
+        dismissFloatingThumbnail(silent: true)
         phase = .selecting
         let mouseLoc = NSEvent.mouseLocation
         var activeOverlay: SelectionWindow?
@@ -325,7 +326,11 @@ extension App {
         let view = SelectionView(frame: NSRect(origin: .zero, size: screen.frame.size))
         view.windowGuides = visibleWindowGuides(for: screen)
         view.initialAutomatic = automatic
+        view.autoStartEnabled = selectionAutoStart
         view.topSafeInset = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
+        view.bottomSafeInset = max(0, screen.visibleFrame.minY - screen.frame.minY)
+        view.leftSafeInset = max(0, screen.visibleFrame.minX - screen.frame.minX)
+        view.rightSafeInset = max(0, screen.frame.maxX - screen.visibleFrame.maxX)
         overlay.contentView = view
         view.onBecameActiveOverlay = { [weak self, weak view] in
             guard let self else { return }
@@ -627,15 +632,19 @@ extension App {
 
     /// 每次截图只创建一个会话；所有退出路径最终释放采集流并恢复菜单。
     func begin(automatic useAutomatic: Bool? = nil) {
+        dismissFloatingThumbnail(silent: true)
         pendingPermissionSelection = nil
         clearSealedSegments()
         stitchSession.reset(); cachedStitchedImage = nil
         segmentEdits.removeAll()
+        resetPreviewUndoHistory()
         captureSaveToken &+= 1
         deliveryState = .unexported
         deliveredSegments.removeAll()
         discardPending = false
         manualResumeRequested = false
+        didAutoFallbackToManual = false
+        currentCaptureUUID = UUID()
         upwardScrollAccumPt = 0
         sessionAutomatic = useAutomatic ?? automatic
         let legacyPace = UserDefaults.standard.bool(forKey: AutoScrollPacer.legacyPaceDefaultsKey)
@@ -735,6 +744,7 @@ extension App {
                             // 约 10 秒仍无稳定帧时与匹配失败一样临时转手动，不改写用户默认设置。
                             if unstable >= 8 {
                                 unstable = 0
+                                didAutoFallbackToManual = true
                                 sessionAutomatic = false
                                 session.buffersFrames = true
                                 updateHUDModeAppearance(paused: false)
@@ -899,6 +909,7 @@ extension App {
                                 failures = 0
                                 try await Task.sleep(nanoseconds: 600_000_000)
                             } else {
+                                didAutoFallbackToManual = true
                                 switchToManualDuringCapture()
                                 updateCaptureBorderWarning("已转手动 · 向上稍退恢复重叠")
                                 setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 完成")
@@ -1008,7 +1019,16 @@ extension App {
                     }
                 }
                 currentSegmentIndex = 0
-                showPreview()
+                archiveCurrentCaptureToRecentHistory()
+                let shouldOpenFullPreview = segmentCount > 1
+                    || postCapturePresentation == .previewWindow
+                    || didAutoFallbackToManual
+                    || stopReason.contains("最大分段上限")
+                if shouldOpenFullPreview {
+                    showPreview()
+                } else {
+                    showFloatingThumbnail()
+                }
             } else if let err = captureFailedError {
                 if isScreenCapturePermissionError(err) || !CGPreflightScreenCaptureAccess() {
                     showPermissionGuide(.screenCapture)

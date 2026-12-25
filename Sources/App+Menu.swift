@@ -50,6 +50,22 @@ extension App: NSMenuDelegate {
         return 2
     }
 
+    @objc func changeSelectionAutoStart(_ sender: NSMenuItem) {
+        guard !capturing && !selecting && !stopping else { return }
+        selectionAutoStart = (sender.tag == 0)
+        UserDefaults.standard.set(!selectionAutoStart, forKey: "manualConfirmSelection")
+        setStatus(selectionAutoStart ? "框选后动作：松手 1 秒自动开始" : "框选后动作：始终停留微调确认")
+        buildStatusMenu()
+    }
+
+    @objc func changePostCapturePresentation(_ sender: NSMenuItem) {
+        guard !capturing && !selecting && !stopping else { return }
+        postCapturePresentation = (sender.tag == 1) ? .previewWindow : .floatingThumbnail
+        UserDefaults.standard.set(postCapturePresentation.rawValue, forKey: "postCapturePresentation")
+        setStatus(postCapturePresentation == .floatingThumbnail ? "截完后动作：桌角非抢焦浮动贴纸" : "截完后动作：直接打开完整预览窗")
+        buildStatusMenu()
+    }
+
     @objc func selectScrollPaceMenuItem(_ sender: NSMenuItem) {
         guard !capturing && !selecting && !stopping else { return }
         let idx = min(max(0, sender.tag), scrollPacePresets.count - 1)
@@ -466,6 +482,24 @@ extension App: NSMenuDelegate {
             }
         }
 
+        if !capturing && !recentHistoryItems.isEmpty {
+            let recentItem = NSMenuItem(title: "最近截图（退出即清）", action: nil, keyEquivalent: "")
+            recentItem.image = symbolImage("clock.arrow.circlepath")
+            let recentMenu = NSMenu(); recentMenu.autoenablesItems = false
+            for (idx, rec) in recentHistoryItems.enumerated() {
+                let isCurrent = hasCapture && rec.id == currentCaptureUUID
+                let suffix = isCurrent ? "（当前）" : ""
+                let entry = NSMenuItem(title: "\(rec.menuTitle)\(suffix)", action: #selector(restoreRecentCaptureFromMenu(_:)), keyEquivalent: "")
+                entry.target = self
+                entry.tag = idx
+                entry.isEnabled = !selecting && !stopping
+                entry.state = isCurrent ? .on : .off
+                recentMenu.addItem(entry)
+            }
+            recentItem.submenu = recentMenu
+            menu.addItem(recentItem)
+        }
+
         let editable = !capturing && !selecting && !stopping
         menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "滚动与节奏"))
@@ -514,6 +548,36 @@ extension App: NSMenuDelegate {
             fmtMenu.addItem(entry)
         }
         fmtItem.submenu = fmtMenu; menu.addItem(fmtItem)
+
+        let selActionLabel = selectionAutoStart ? "松手 1s 自动开始" : "停留微调确认"
+        let selActionItem = NSMenuItem(title: "框选后动作 · \(selActionLabel)", action: nil, keyEquivalent: "")
+        selActionItem.image = symbolImage("cursorarrow.rays")
+        let selActionMenu = NSMenu(); selActionMenu.autoenablesItems = false
+        for (tag, title, isOn) in [
+            (0, "松手 1 秒自动开滚（推荐 · 动鼠即停微调）", selectionAutoStart),
+            (1, "始终停留微调确认", !selectionAutoStart)
+        ] {
+            let entry = NSMenuItem(title: title, action: #selector(changeSelectionAutoStart(_:)), keyEquivalent: "")
+            entry.target = self; entry.tag = tag; entry.isEnabled = editable
+            entry.state = isOn ? .on : .off
+            selActionMenu.addItem(entry)
+        }
+        selActionItem.submenu = selActionMenu; menu.addItem(selActionItem)
+
+        let postLabel = postCapturePresentation == .floatingThumbnail ? "桌角浮动贴纸" : "打开完整预览"
+        let postItem = NSMenuItem(title: "截完后动作 · \(postLabel)", action: nil, keyEquivalent: "")
+        postItem.image = symbolImage("pip")
+        let postMenu = NSMenu(); postMenu.autoenablesItems = false
+        for (tag, title, isOn) in [
+            (0, "桌角浮动贴纸（推荐 · 不抢焦点，可直接拖出或复制）", postCapturePresentation == .floatingThumbnail),
+            (1, "直接打开完整预览窗（多段或异常时始终自动采用）", postCapturePresentation == .previewWindow)
+        ] {
+            let entry = NSMenuItem(title: title, action: #selector(changePostCapturePresentation(_:)), keyEquivalent: "")
+            entry.target = self; entry.tag = tag; entry.isEnabled = editable
+            entry.state = isOn ? .on : .off
+            postMenu.addItem(entry)
+        }
+        postItem.submenu = postMenu; menu.addItem(postItem)
 
         let advancedItem = NSMenuItem(title: "高级选项 · \(frameRate) fps", action: nil, keyEquivalent: "")
         advancedItem.image = symbolImage("slider.horizontal.3")

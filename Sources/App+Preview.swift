@@ -2,8 +2,9 @@ import Cocoa
 import UniformTypeIdentifiers
 
 // 预览窗全局只有一个，缩放模式、编辑状态与控件引用集中维护。
-private enum PreviewZoom: Int { case fitWidth = 0, actual = 1, double = 2 }
+private enum PreviewZoom: Int { case fitWidth = 0, actual = 1, double = 2, custom = 3 }
 private var previewZoom: PreviewZoom = .fitWidth
+private var previewCustomScale: CGFloat = 0.5
 private weak var previewCanvas: PreviewCanvasView?
 private weak var previewZoomControl: NSSegmentedControl?
 private weak var previewFormatPopup: NSPopUpButton?
@@ -12,12 +13,18 @@ private weak var previewCopyButton: NSButton?
 private weak var previewTrimButton: NSButton?
 private weak var previewMosaicButton: NSButton?
 private weak var previewUndoButton: NSButton?
+private weak var previewRedoButton: NSButton?
+private weak var previewContextBanner: AdaptiveEffectView?
+private weak var previewContextLabel: NSTextField?
+private weak var previewContextResetBtn: NSButton?
 private weak var previewSegmentPrevBtn: NSButton?
 private weak var previewSegmentNextBtn: NSButton?
 private weak var previewSegmentLabel: NSTextField?
 private weak var previewSegmentContainer: NSView?
 private weak var previewDragChip: DragExportChip?
 private var previewToolbarDelegate: PreviewToolbarDelegate?
+private var previewUndoStacks: [Int: [SegmentEdits]] = [:]
+private var previewRedoStacks: [Int: [SegmentEdits]] = [:]
 private var previewLoadToken: UInt64 = 0
 private var previewLoadedSegmentIndex: Int?
 private var previewLoadingSegment = false
@@ -30,36 +37,56 @@ private var previewLastPreparedDragToken: UInt64 = 0
 private var previewLastPreparedDragSegment: Int = 0
 private var previewLastPreparedDragIsFullPDF = false
 
-/// 预览窗口原生快捷键支持（⌘C 复制、⌘S 保存、⌘Z 撤销打码、⌘+/⌘-/⌘0 缩放、←/→ 切段、两级 Esc 退工具/暂存关闭）。
+/// 预览窗口原生快捷键支持（⌘C 复制、⌘S 保存、⌘Z/⌘⇧Z 撤销重做、⌘+/⌘-/⌘0 缩放、⌘↑/⌘↓/Home/End 首尾秒跳、←/→ 切段、两级 Esc）。
 private final class PreviewPanel: NSPanel {
     var onCopy: (() -> Void)?
     var onUndo: (() -> Void)?
+    var onRedo: (() -> Void)?
     var onZoomStep: ((Int) -> Void)?
     var onZoomReset: (() -> Void)?
     var onSegmentStep: ((Int) -> Void)?
+    var onScrollJump: ((Bool) -> Void)? // true = 跳顶部, false = 跳底部
+    var onPageScroll: ((Bool) -> Void)? // true = 向上翻页, false = 向下翻页
     var onEscapeStep: (() -> Bool)?
     var onEscapeClose: (() -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags == .command, let ch = event.charactersIgnoringModifiers?.lowercased() {
-            switch ch {
-            case "c": onCopy?(); return true
-            case "z": onUndo?(); return true
-            case "=", "+": onZoomStep?(1); return true
-            case "-": onZoomStep?(-1); return true
-            case "0": onZoomReset?(); return true
-            default: break
+        if flags == .command {
+            if event.keyCode == 126 { onScrollJump?(true); return true }
+            if event.keyCode == 125 { onScrollJump?(false); return true }
+            if let ch = event.charactersIgnoringModifiers?.lowercased() {
+                switch ch {
+                case "c": onCopy?(); return true
+                case "z": onUndo?(); return true
+                case "=", "+": onZoomStep?(1); return true
+                case "-": onZoomStep?(-1); return true
+                case "0": onZoomReset?(); return true
+                default: break
+                }
             }
+        } else if flags == [.command, .shift], let ch = event.charactersIgnoringModifiers?.lowercased(), ch == "z" {
+            onRedo?()
+            return true
         }
         return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if flags.isEmpty {
-            if event.keyCode == 123 { onSegmentStep?(-1); return }
-            if event.keyCode == 124 { onSegmentStep?(1); return }
+            switch event.keyCode {
+            case 123: onSegmentStep?(-1); return
+            case 124: onSegmentStep?(1); return
+            case 115: onScrollJump?(true); return  // Home
+            case 119: onScrollJump?(false); return // End
+            case 116: onPageScroll?(true); return  // PageUp
+            case 121, 49: onPageScroll?(false); return // PageDown / Space
+            default: break
+            }
+        } else if flags == .shift && event.keyCode == 49 {
+            onPageScroll?(true)
+            return
         }
         super.keyDown(with: event)
     }
@@ -71,16 +98,99 @@ private final class PreviewPanel: NSPanel {
     }
 }
 
+/// 生成与原图局部明暗色调自然融合的不可逆大块像素化脱敏贴图（仅 `cols × rows` 极小尺寸，供 CALayer `.nearest` 放大与导出烘焙共用）。
+fileprivate func makePixelatedMosaicPatch(from base: CGImage, normRect: CGRect) -> CGImage? {
+    let origW = base.width
+    let origH = base.height
+    guard origW > 0, origH > 0 else { return nil }
+    let x0 = min(origW - 1, max(0, Int((normRect.minX * CGFloat(origW)).rounded())))
+    let y0 = min(origH - 1, max(0, Int((normRect.minY * CGFloat(origH)).rounded())))
+    let w = min(origW - x0, max(1, Int((normRect.width * CGFloat(origW)).rounded())))
+    let h = min(origH - y0, max(1, Int((normRect.height * CGFloat(origH)).rounded())))
+    let cropRect = CGRect(x: x0, y: y0, width: w, height: h)
+    guard let sub = base.cropping(to: cropRect) else { return nil }
+
+    let block = max(16, origW / 52)
+    let cols = max(1, Int(ceil(Double(w) / Double(block))))
+    let rows = max(1, Int(ceil(Double(h) / Double(block))))
+    let bytesPerRow = cols * 4
+    var buf = [UInt8](repeating: 0, count: rows * bytesPerRow)
+    let cs = CGColorSpaceCreateDeviceRGB()
+
+    let ok: Bool = buf.withUnsafeMutableBytes { raw in
+        guard let baseAddr = raw.baseAddress,
+              let ctx = CGContext(
+                data: baseAddr,
+                width: cols,
+                height: rows,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return false }
+        ctx.interpolationQuality = .medium
+        ctx.draw(sub, in: CGRect(x: 0, y: 0, width: cols, height: rows))
+        return true
+    }
+    guard ok else { return nil }
+
+    // 邻格轻度横向柔化混合，彻底抹除单字符高对比残余轮廓，同时保持与周围深/浅色底色浑然一体。
+    if cols > 1 {
+        let src = buf
+        for r in 0..<rows {
+            for c in 0..<cols {
+                let left = max(0, c - 1)
+                let right = min(cols - 1, c + 1)
+                let iSelf = r * bytesPerRow + c * 4
+                let iLeft = r * bytesPerRow + left * 4
+                let iRight = r * bytesPerRow + right * 4
+                for ch in 0..<3 {
+                    let mixed = (Int(src[iLeft + ch]) + Int(src[iSelf + ch]) * 2 + Int(src[iRight + ch]) + 2) / 4
+                    buf[iSelf + ch] = UInt8(min(255, max(0, mixed)))
+                }
+                buf[iSelf + 3] = 255
+            }
+        }
+    } else {
+        for i in stride(from: 3, to: buf.count, by: 4) { buf[i] = 255 }
+    }
+
+    return buf.withUnsafeMutableBytes { raw -> CGImage? in
+        guard let baseAddr = raw.baseAddress,
+              let ctx = CGContext(
+                data: baseAddr,
+                width: cols,
+                height: rows,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+        return ctx.makeImage()
+    }
+}
+
 /// 可交互的长图画布：底层用原生 NSImageView 硬件直出渲染，上层使用轻量 CALayer 按需绘制
-/// 头尾裁剪暗幕/手柄与马赛克块，不分配覆盖整张超长图的软件绘制后备纹理，彻底杜绝白屏。
+/// 头尾裁剪暗幕/手柄与自适应像素化马赛克块，不分配覆盖整张超长图的软件绘制后备纹理，彻底杜绝白屏。
 final class PreviewCanvasView: NSView {
     private enum DragAction { case none, trimTop, trimBottom, mosaic }
+    private struct MosaicRectKey: Hashable {
+        let x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat
+        init(_ r: CGRect) {
+            self.x = r.origin.x; self.y = r.origin.y
+            self.w = r.size.width; self.h = r.size.height
+        }
+    }
 
     private let imageView: NSImageView
     private let overlayHost: NSView
+    private var mosaicPatchCache: [MosaicRectKey: CGImage] = [:]
+    private var preDragEditsSnapshot: SegmentEdits?
+    private var lastDragRebuildTime: TimeInterval = 0
 
     var cgImage: CGImage? {
         didSet {
+            mosaicPatchCache.removeAll()
             imageView.image = cgImage.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
             rebuildOverlayLayers()
         }
@@ -93,12 +203,15 @@ final class PreviewCanvasView: NSView {
     var canTrimBottom = true { didSet { rebuildOverlayLayers() } }
 
     /// 归一化（0...0.45）的顶部与底部裁剪比例（均以图片顶/底边缘向内计算）。
-    var topTrimRatio: CGFloat = 0 { didSet { rebuildOverlayLayers() } }
-    var bottomTrimRatio: CGFloat = 0 { didSet { rebuildOverlayLayers() } }
+    var topTrimRatio: CGFloat = 0
+    var bottomTrimRatio: CGFloat = 0
     /// 归一化（0...1，左上原点）的马赛克区域列表，缩放不变形且与导出坐标一致。
-    var mosaicRects: [CGRect] = [] { didSet { rebuildOverlayLayers() } }
+    var mosaicRects: [CGRect] = []
+    var onWillCommitEdit: ((SegmentEdits) -> Void)?
     var onEditChanged: (() -> Void)?
     var onLockedTrimTapped: ((String) -> Void)?
+    var onMagnifyDelta: ((CGFloat) -> Void)?
+    var onMosaicDeletedFeedback: (() -> Void)?
 
     private var dragAction: DragAction = .none
     private var mosaicStart: NSPoint = .zero
@@ -160,11 +273,24 @@ final class PreviewCanvasView: NSView {
         applyEdits(SegmentEdits())
     }
 
-    func undoLastMosaic() {
-        guard !mosaicRects.isEmpty else { return }
-        mosaicRects.removeLast()
-        rebuildOverlayLayers()
-        onEditChanged?()
+    override func magnify(with event: NSEvent) {
+        guard isInteractionEnabled else { return }
+        onMagnifyDelta?(event.magnification)
+    }
+
+    private func hitTestMosaicIndex(at p: NSPoint) -> Int? {
+        guard bounds.width > 1, bounds.height > 1 else { return nil }
+        for (idx, norm) in mosaicRects.enumerated().reversed() {
+            let h = norm.height * bounds.height
+            let r = CGRect(
+                x: norm.minX * bounds.width,
+                y: bounds.height - (norm.minY * bounds.height) - h,
+                width: norm.width * bounds.width,
+                height: h
+            ).insetBy(dx: -3, dy: -3)
+            if r.contains(p) { return idx }
+        }
+        return nil
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -177,6 +303,7 @@ final class PreviewCanvasView: NSView {
             let bottomLineY = bottomTrimRatio * bounds.height
             if abs(p.y - topLineY) <= 18 {
                 if canTrimTop {
+                    preDragEditsSnapshot = edits
                     dragAction = .trimTop
                 } else {
                     onLockedTrimTapped?("多段接缝已锁定防断层，仅首段可裁切顶部")
@@ -185,6 +312,7 @@ final class PreviewCanvasView: NSView {
             }
             if abs(p.y - bottomLineY) <= 18 {
                 if canTrimBottom {
+                    preDragEditsSnapshot = edits
                     dragAction = .trimBottom
                 } else {
                     onLockedTrimTapped?("多段接缝已锁定防断层，仅末段可裁切底部")
@@ -194,6 +322,7 @@ final class PreviewCanvasView: NSView {
         }
 
         if mosaicMode {
+            preDragEditsSnapshot = edits
             dragAction = .mosaic
             mosaicStart = p
             activeMosaicRect = CGRect(origin: p, size: .zero)
@@ -203,6 +332,7 @@ final class PreviewCanvasView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard dragAction != .none, bounds.width > 1, bounds.height > 1 else { return }
+        autoscroll(with: event)
         let p = convert(event.locationInWindow, from: nil)
         let clampedX = min(max(0, p.x), bounds.width)
         let clampedY = min(max(0, p.y), bounds.height)
@@ -211,11 +341,9 @@ final class PreviewCanvasView: NSView {
         case .trimTop:
             let maxTop = max(0, 0.90 - bottomTrimRatio)
             topTrimRatio = min(maxTop, max(0, (bounds.height - clampedY) / bounds.height))
-            onEditChanged?()
         case .trimBottom:
             let maxBottom = max(0, 0.90 - topTrimRatio)
             bottomTrimRatio = min(maxBottom, max(0, clampedY / bounds.height))
-            onEditChanged?()
         case .mosaic:
             let x = min(mosaicStart.x, clampedX)
             let y = min(mosaicStart.y, clampedY)
@@ -223,48 +351,89 @@ final class PreviewCanvasView: NSView {
         case .none:
             break
         }
-        rebuildOverlayLayers()
+        let now = CACurrentMediaTime()
+        if now - lastDragRebuildTime >= 0.014 {
+            lastDragRebuildTime = now
+            rebuildOverlayLayers()
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
-        if dragAction == .mosaic, let rect = activeMosaicRect, rect.width >= 8, rect.height >= 6, bounds.width > 1, bounds.height > 1 {
-            let norm = CGRect(
-                x: rect.minX / bounds.width,
-                y: (bounds.height - rect.maxY) / bounds.height,
-                width: rect.width / bounds.width,
-                height: rect.height / bounds.height
-            )
-            mosaicRects.append(norm)
-            onEditChanged?()
+        let p = convert(event.locationInWindow, from: nil)
+        let priorSnapshot = preDragEditsSnapshot
+        preDragEditsSnapshot = nil
+
+        if dragAction == .mosaic {
+            let dragDist = hypot(p.x - mosaicStart.x, p.y - mosaicStart.y)
+            if dragDist < 6, let hitIdx = hitTestMosaicIndex(at: p) {
+                if let snap = priorSnapshot { onWillCommitEdit?(snap) }
+                let removed = mosaicRects.remove(at: hitIdx)
+                mosaicPatchCache.removeValue(forKey: MosaicRectKey(removed))
+                activeMosaicRect = nil
+                dragAction = .none
+                rebuildOverlayLayers()
+                onEditChanged?()
+                onMosaicDeletedFeedback?()
+                return
+            }
+            if let rect = activeMosaicRect, rect.width >= 8, rect.height >= 6, bounds.width > 1, bounds.height > 1 {
+                if let snap = priorSnapshot { onWillCommitEdit?(snap) }
+                let norm = CGRect(
+                    x: rect.minX / bounds.width,
+                    y: (bounds.height - rect.maxY) / bounds.height,
+                    width: rect.width / bounds.width,
+                    height: rect.height / bounds.height
+                )
+                mosaicRects.append(norm)
+                onEditChanged?()
+            }
+        } else if dragAction == .trimTop || dragAction == .trimBottom {
+            if let snap = priorSnapshot, snap != edits {
+                onWillCommitEdit?(snap)
+                onEditChanged?()
+            }
         }
         activeMosaicRect = nil
         dragAction = .none
         rebuildOverlayLayers()
     }
 
-    private func makeMosaicTileImage() -> CGImage? {
-        let size = 16
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            return nil
-        }
-        ctx.setFillColor(red: 0.56, green: 0.58, blue: 0.62, alpha: 0.96)
-        ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
-        ctx.fill(CGRect(x: 8, y: 8, width: 8, height: 8))
-        ctx.setFillColor(red: 0.72, green: 0.74, blue: 0.78, alpha: 0.96)
-        ctx.fill(CGRect(x: 8, y: 0, width: 8, height: 8))
-        ctx.fill(CGRect(x: 0, y: 8, width: 8, height: 8))
-        return ctx.makeImage()
-    }
-
-    private func makeMosaicLayer(frame: CGRect, patternColor: CGColor) -> CALayer {
+    private func makePixelatedMosaicLayer(frame: CGRect, norm: CGRect) -> CALayer {
         let layer = CALayer()
         layer.frame = frame
-        layer.backgroundColor = patternColor
-        layer.cornerRadius = 3
+        layer.cornerRadius = 4
         layer.masksToBounds = true
-        layer.borderWidth = 1
-        layer.borderColor = NSColor.white.withAlphaComponent(0.55).cgColor
+        if let base = cgImage {
+            let key = MosaicRectKey(norm)
+            let patch: CGImage?
+            if let cached = mosaicPatchCache[key] {
+                patch = cached
+            } else if let created = makePixelatedMosaicPatch(from: base, normRect: norm) {
+                mosaicPatchCache[key] = created
+                patch = created
+            } else {
+                patch = nil
+            }
+            layer.contents = patch
+            layer.magnificationFilter = .nearest
+        }
+        if layer.contents == nil {
+            layer.backgroundColor = NSColor.darkGray.withAlphaComponent(0.92).cgColor
+        }
+        layer.borderWidth = mosaicMode ? 1.0 : 0.5
+        layer.borderColor = (mosaicMode
+            ? NSColor.controlAccentColor.withAlphaComponent(0.65)
+            : NSColor.white.withAlphaComponent(0.24)).cgColor
+        return layer
+    }
+
+    private func makeActiveMosaicSelectionLayer(frame: CGRect) -> CALayer {
+        let layer = CALayer()
+        layer.frame = frame
+        layer.cornerRadius = 4
+        layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
+        layer.borderWidth = 1.5
+        layer.borderColor = NSColor.controlAccentColor.cgColor
         return layer
     }
 
@@ -305,14 +474,8 @@ final class PreviewCanvasView: NSView {
         overlayHost.isHidden = !needsOverlay
         guard needsOverlay, bounds.width > 1, bounds.height > 1 else { return }
 
-        // 1. 马赛克块
+        // 1. 自适应底色大块像素化马赛克层
         if !mosaicRects.isEmpty || activeMosaicRect != nil {
-            let patternColor: CGColor
-            if let tile = makeMosaicTileImage() {
-                patternColor = NSColor(patternImage: NSImage(cgImage: tile, size: NSSize(width: 16, height: 16))).cgColor
-            } else {
-                patternColor = NSColor.gray.withAlphaComponent(0.92).cgColor
-            }
             for norm in mosaicRects {
                 let h = norm.height * bounds.height
                 let r = CGRect(
@@ -321,10 +484,10 @@ final class PreviewCanvasView: NSView {
                     width: norm.width * bounds.width,
                     height: h
                 )
-                rootLayer.addSublayer(makeMosaicLayer(frame: r, patternColor: patternColor))
+                rootLayer.addSublayer(makePixelatedMosaicLayer(frame: r, norm: norm))
             }
             if let active = activeMosaicRect, active.width > 2, active.height > 2 {
-                rootLayer.addSublayer(makeMosaicLayer(frame: active, patternColor: patternColor))
+                rootLayer.addSublayer(makeActiveMosaicSelectionLayer(frame: active))
             }
         }
 
@@ -722,31 +885,21 @@ func renderEditedImage(_ base: CGImage, topTrimRatio: CGFloat, bottomTrimRatio: 
     let drawRect = CGRect(x: 0, y: -CGFloat(cropBottom), width: CGFloat(origW), height: CGFloat(origH))
     ctx.draw(base, in: drawRect)
 
-    // 烘焙马赛克块（mosaicRects 为左上原点归一化坐标）
+    // 烘焙不可逆像素化脱敏块（mosaicRects 为原图左上原点归一化坐标；任一打码块生成失败均中止导出，绝不泄漏原图）
     if hasMosaic {
-        let block = max(12, origW / 60)
+        ctx.interpolationQuality = .none
         for norm in mosaicRects {
+            guard let patch = makePixelatedMosaicPatch(from: base, normRect: norm) else {
+                return nil
+            }
             let x0 = Int((norm.minX * CGFloat(origW)).rounded())
             let yTop = Int((norm.minY * CGFloat(origH)).rounded()) - cropTop
             let w = max(1, Int((norm.width * CGFloat(origW)).rounded()))
             let h = max(1, Int((norm.height * CGFloat(origH)).rounded()))
             let cgY = outH - yTop - h
-            let target = CGRect(x: x0, y: cgY, width: w, height: h).intersection(CGRect(x: 0, y: 0, width: origW, height: outH))
-            guard !target.isEmpty else { continue }
-            var y = Int(target.minY)
-            while y < Int(target.maxY) {
-                var x = Int(target.minX)
-                while x < Int(target.maxX) {
-                    let bw = min(block, Int(target.maxX) - x)
-                    let bh = min(block, Int(target.maxY) - y)
-                    let isEven = ((x / block) + (y / block)) % 2 == 0
-                    let gray: CGFloat = isEven ? 0.56 : 0.72
-                    ctx.setFillColor(red: gray, green: gray, blue: gray, alpha: 1.0)
-                    ctx.fill(CGRect(x: x, y: y, width: bw, height: bh))
-                    x += block
-                }
-                y += block
-            }
+            let fullRect = CGRect(x: x0, y: cgY, width: w, height: h)
+            guard fullRect.intersects(CGRect(x: 0, y: 0, width: origW, height: outH)) else { continue }
+            ctx.draw(patch, in: fullRect)
         }
     }
     return ctx.makeImage()
@@ -937,6 +1090,7 @@ extension App: NSWindowDelegate {
         }
         if asSaved {
             deliveryState = .saved
+            dismissFloatingThumbnail(silent: true)
         } else if deliveryState != .saved {
             deliveryState = .delivered
         }
@@ -1009,34 +1163,160 @@ extension App: NSWindowDelegate {
         let isEdited = trimTopPx > 0 || trimBottomPx > 0 || !canvas.mosaicRects.isEmpty
         let count = segmentCount
         let editSuffix = isEdited ? " · 已编辑" : ""
-        if count > 1 {
-            previewSizeLabel?.stringValue = "第 \(currentSegmentIndex + 1)/\(count) 段 · \(img.width) × \(effH)\(editSuffix)"
-        } else {
-            previewSizeLabel?.stringValue = "\(img.width) × \(effH) px\(editSuffix)"
-        }
+        let sizeText = count > 1
+            ? "第 \(currentSegmentIndex + 1)/\(count) 段 · \(img.width) × \(effH) px\(editSuffix)"
+            : "\(img.width) × \(effH) px\(editSuffix)"
+
+        let statusDesc: String
         switch deliveryState {
         case .saved:
-            previewReasonLabel?.stringValue = "✓ 已保存 · 仍可继续复制或拖拽"
-            previewReasonLabel?.toolTip = previewReasonLabel?.stringValue
+            statusDesc = "✓ 已保存"
         case .delivered:
-            previewReasonLabel?.stringValue = "✓ 已复制/拖出 · 仍可保存为文件"
-            previewReasonLabel?.toolTip = previewReasonLabel?.stringValue
+            statusDesc = "✓ 已复制/拖出"
         case .unexported:
             if count > 1 && !deliveredSegments.isEmpty {
-                let text = "已导出 \(deliveredSegments.count)/\(count) 段 · 其余分段待导出"
-                previewReasonLabel?.stringValue = text
-                previewReasonLabel?.toolTip = text
+                statusDesc = "已导出 \(deliveredSegments.count)/\(count) 段"
             } else {
-                let reasonText = stopReason.isEmpty ? "截取完成" : stopReason
-                previewReasonLabel?.stringValue = reasonText
-                previewReasonLabel?.toolTip = reasonText
+                statusDesc = stopReason.isEmpty ? "待导出" : stopReason
             }
         }
-        previewUndoButton?.isHidden = canvas.mosaicRects.isEmpty
+        // 将尺寸与状态迁入 macOS 原生统一标题栏 subtitle，彻底释放底栏横向空间。
+        previewWindow?.subtitle = "\(sizeText)  ·  \(statusDesc)"
+        previewSizeLabel?.stringValue = sizeText
+        previewReasonLabel?.stringValue = statusDesc
+        updatePreviewUndoRedoButtons()
+        updatePreviewContextBanner()
+    }
+
+    func resetPreviewUndoHistory() {
+        previewUndoStacks.removeAll()
+        previewRedoStacks.removeAll()
+        updatePreviewUndoRedoButtons()
+    }
+
+    private func recordUndoSnapshot(_ snapshot: SegmentEdits) {
+        var stack = previewUndoStacks[currentSegmentIndex] ?? []
+        stack.append(snapshot)
+        if stack.count > 40 { stack.removeFirst() }
+        previewUndoStacks[currentSegmentIndex] = stack
+        previewRedoStacks[currentSegmentIndex] = []
+        updatePreviewUndoRedoButtons()
+    }
+
+    private func updatePreviewUndoRedoButtons() {
+        let canUndo = !(previewUndoStacks[currentSegmentIndex]?.isEmpty ?? true)
+        let canRedo = !(previewRedoStacks[currentSegmentIndex]?.isEmpty ?? true)
+        previewUndoButton?.isHidden = !canUndo && !canRedo
+        previewUndoButton?.isEnabled = canUndo
+        previewRedoButton?.isHidden = !canRedo
+        previewRedoButton?.isEnabled = canRedo
+    }
+
+    @objc private func undoPreviewEdit() {
+        guard let canvas = previewCanvas, !previewLoadingSegment,
+              var stack = previewUndoStacks[currentSegmentIndex],
+              let prev = stack.popLast() else { return }
+        previewUndoStacks[currentSegmentIndex] = stack
+        var redo = previewRedoStacks[currentSegmentIndex] ?? []
+        redo.append(canvas.edits)
+        previewRedoStacks[currentSegmentIndex] = redo
+        canvas.applyEdits(prev)
+        handlePreviewEditChanged()
+    }
+
+    @objc private func redoPreviewEdit() {
+        guard let canvas = previewCanvas, !previewLoadingSegment,
+              var redo = previewRedoStacks[currentSegmentIndex],
+              let next = redo.popLast() else { return }
+        previewRedoStacks[currentSegmentIndex] = redo
+        var undo = previewUndoStacks[currentSegmentIndex] ?? []
+        undo.append(canvas.edits)
+        previewUndoStacks[currentSegmentIndex] = undo
+        canvas.applyEdits(next)
+        handlePreviewEditChanged()
+    }
+
+    @objc private func resetActiveToolEdits() {
+        guard let canvas = previewCanvas, !previewLoadingSegment else { return }
+        if canvas.trimMode && (canvas.topTrimRatio > 0.001 || canvas.bottomTrimRatio > 0.001) {
+            recordUndoSnapshot(canvas.edits)
+            canvas.applyEdits(SegmentEdits(topTrimRatio: 0, bottomTrimRatio: 0, mosaicRects: canvas.mosaicRects))
+            handlePreviewEditChanged()
+        } else if canvas.mosaicMode && !canvas.mosaicRects.isEmpty {
+            recordUndoSnapshot(canvas.edits)
+            canvas.applyEdits(SegmentEdits(topTrimRatio: canvas.topTrimRatio, bottomTrimRatio: canvas.bottomTrimRatio, mosaicRects: []))
+            handlePreviewEditChanged()
+        }
+    }
+
+    @objc private func exitActivePreviewToolMode() {
+        previewCanvas?.trimMode = false
+        previewCanvas?.mosaicMode = false
+        previewTrimButton?.state = .off
+        previewMosaicButton?.state = .off
+        updatePreviewContextBanner()
+    }
+
+    private func updatePreviewContextBanner() {
+        guard let banner = previewContextBanner, let canvas = previewCanvas else { return }
+        if canvas.trimMode {
+            let canTop = canvas.canTrimTop
+            let canBottom = canvas.canTrimBottom
+            if !canTop && !canBottom {
+                previewContextLabel?.stringValue = "当前为中间分段（首尾拼接接缝已锁定防断层），请切至首段或末段裁剪"
+            } else if !canBottom {
+                previewContextLabel?.stringValue = "✂ 首段裁剪：拖动顶部蓝线修剪（底边接缝已锁定） · ⌘Z 撤销 · Esc 完成"
+            } else if !canTop {
+                previewContextLabel?.stringValue = "✂ 末段裁剪：拖动底部蓝线修剪（顶边接缝已锁定） · ⌘Z 撤销 · Esc 完成"
+            } else {
+                previewContextLabel?.stringValue = "✂ 拖动图片顶/底部蓝线修剪头尾 · ⌘Z 撤销 · Esc 完成"
+            }
+            previewContextResetBtn?.title = "重置裁剪"
+            previewContextResetBtn?.isHidden = (canvas.topTrimRatio <= 0.001 && canvas.bottomTrimRatio <= 0.001)
+            banner.isHidden = false
+        } else if canvas.mosaicMode {
+            previewContextLabel?.stringValue = "▓ 拖框涂抹像素化打码 · 单击已有打码块可删除 · ⌘Z 撤销 · Esc 完成"
+            previewContextResetBtn?.title = "清空打码"
+            previewContextResetBtn?.isHidden = canvas.mosaicRects.isEmpty
+            banner.isHidden = false
+        } else {
+            banner.isHidden = true
+        }
+    }
+
+    private func scrollPreviewJump(toTop: Bool) {
+        guard let scroll = previewScroll, let canvas = previewCanvas else { return }
+        let clip = scroll.contentView
+        let targetY = toTop ? max(0, canvas.frame.maxY - clip.bounds.height) : 0
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: targetY))
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    private func scrollPreviewByPage(up: Bool) {
+        guard let scroll = previewScroll, let canvas = previewCanvas else { return }
+        let clip = scroll.contentView
+        let pageDelta = max(120, clip.bounds.height * 0.86)
+        let maxY = max(0, canvas.frame.height - clip.bounds.height)
+        let nextY = up ? min(maxY, clip.bounds.origin.y + pageDelta) : max(0, clip.bounds.origin.y - pageDelta)
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: nextY))
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    @objc private func openInSystemPreview() {
+        guard let url = prepareTempDragFile() else { return }
+        if shouldMarkSaved(saveToken: previewLastPreparedDragToken, currentToken: captureSaveToken) {
+            if previewLastPreparedDragIsFullPDF {
+                markAllSegmentsDelivered(asSaved: false)
+            } else {
+                markSegmentDelivered(previewLastPreparedDragSegment)
+            }
+        }
+        NSWorkspace.shared.open(url)
     }
 
     @objc func showPreview() {
         guard hasCapture, segmentCount > 0 else { return }
+        dismissFloatingThumbnail(silent: true)
         let targetScreen = targetPreviewScreen()
         let visibleFrame = targetScreen?.visibleFrame
         if previewWindow == nil {
@@ -1054,20 +1334,17 @@ extension App: NSWindowDelegate {
             panel.minSize = NSSize(width: min(680, width), height: min(460, height))
             panel.delegate = self
             panel.onCopy = { [weak self] in self?.copyToClipboard() }
-            panel.onUndo = { [weak self] in
-                guard self != nil else { return }
-                previewCanvas?.undoLastMosaic()
-            }
+            panel.onUndo = { [weak self] in self?.undoPreviewEdit() }
+            panel.onRedo = { [weak self] in self?.redoPreviewEdit() }
             panel.onZoomStep = { [weak self] delta in self?.stepPreviewZoom(delta) }
             panel.onZoomReset = { [weak self] in self?.setPreviewZoom(.fitWidth) }
             panel.onSegmentStep = { [weak self] delta in self?.stepPreviewSegment(delta) }
+            panel.onScrollJump = { [weak self] toTop in self?.scrollPreviewJump(toTop: toTop) }
+            panel.onPageScroll = { [weak self] up in self?.scrollPreviewByPage(up: up) }
             panel.onEscapeStep = { [weak self] in
-                guard self != nil, let canvas = previewCanvas else { return false }
+                guard let self, let canvas = previewCanvas else { return false }
                 if canvas.trimMode || canvas.mosaicMode {
-                    canvas.trimMode = false
-                    canvas.mosaicMode = false
-                    previewTrimButton?.state = .off
-                    previewMosaicButton?.state = .off
+                    self.exitActivePreviewToolMode()
                     return true
                 }
                 return false
@@ -1120,15 +1397,22 @@ extension App: NSWindowDelegate {
             mosaicBtn.toolTip = "在长图上拖框遮挡敏感信息（⌘Z 撤销）"
             mosaicBtn.setAccessibilityLabel("马赛克打码模式")
 
-            let undoBtn = NSButton(title: "撤销", target: self, action: #selector(undoMosaic))
+            let undoBtn = NSButton(image: NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: "撤销")!, target: self, action: #selector(undoPreviewEdit))
             undoBtn.bezelStyle = .texturedRounded
             undoBtn.controlSize = .small
             undoBtn.isHidden = true
-            undoBtn.toolTip = "撤销上一笔打码（⌘Z）"
+            undoBtn.toolTip = "撤销上一步裁剪或打码（⌘Z）"
+
+            let redoBtn = NSButton(image: NSImage(systemSymbolName: "arrow.uturn.forward", accessibilityDescription: "重做")!, target: self, action: #selector(redoPreviewEdit))
+            redoBtn.bezelStyle = .texturedRounded
+            redoBtn.controlSize = .small
+            redoBtn.isHidden = true
+            redoBtn.toolTip = "重做（⌘⇧Z）"
 
             toolsStack.addArrangedSubview(trimBtn)
             toolsStack.addArrangedSubview(mosaicBtn)
             toolsStack.addArrangedSubview(undoBtn)
+            toolsStack.addArrangedSubview(redoBtn)
 
             let tbDelegate = PreviewToolbarDelegate(segmentView: segStack, zoomControl: zoom, toolsView: toolsStack)
             let toolbar = NSToolbar(identifier: "LongScreencapPreviewToolbar")
@@ -1149,35 +1433,79 @@ extension App: NSWindowDelegate {
             scroll.translatesAutoresizingMaskIntoConstraints = false
 
             let canvas = PreviewCanvasView(frame: .zero)
+            canvas.onWillCommitEdit = { [weak self] snap in
+                self?.recordUndoSnapshot(snap)
+            }
             canvas.onEditChanged = { [weak self] in
                 self?.handlePreviewEditChanged()
             }
             canvas.onLockedTrimTapped = { [weak self] tip in
                 self?.showToast(tip, symbol: "lock.fill", duration: 2.2)
             }
+            canvas.onMagnifyDelta = { [weak self] delta in
+                self?.applyTrackpadMagnification(delta: delta)
+            }
+            canvas.onMosaicDeletedFeedback = { [weak self] in
+                self?.showToast("已移除该处打码（⌘Z 可恢复）", symbol: "arrow.uturn.backward", duration: 1.6)
+            }
             scroll.documentView = canvas
             content.addSubview(scroll)
+
+            // 2.5 裁剪/打码激活时悬停在画布顶部的上下文操作胶囊（不随长图滚走）
+            let ctxBanner = AdaptiveEffectView(frame: .zero)
+            ctxBanner.material = .hudWindow
+            ctxBanner.blendingMode = .withinWindow
+            ctxBanner.state = .active
+            ctxBanner.wantsLayer = true
+            ctxBanner.layer?.cornerRadius = 15
+            ctxBanner.layer?.masksToBounds = true
+            ctxBanner.layer?.borderWidth = 1
+            ctxBanner.updateAdaptiveBorder()
+            ctxBanner.isHidden = true
+            ctxBanner.translatesAutoresizingMaskIntoConstraints = false
+
+            let ctxStack = NSStackView()
+            ctxStack.orientation = .horizontal
+            ctxStack.alignment = .centerY
+            ctxStack.spacing = 8
+            ctxStack.translatesAutoresizingMaskIntoConstraints = false
+            ctxBanner.addSubview(ctxStack)
+            NSLayoutConstraint.activate([
+                ctxStack.leadingAnchor.constraint(equalTo: ctxBanner.leadingAnchor, constant: 12),
+                ctxStack.trailingAnchor.constraint(equalTo: ctxBanner.trailingAnchor, constant: -10),
+                ctxStack.topAnchor.constraint(equalTo: ctxBanner.topAnchor, constant: 5),
+                ctxStack.bottomAnchor.constraint(equalTo: ctxBanner.bottomAnchor, constant: -5),
+            ])
+
+            let ctxLabel = NSTextField(labelWithString: "")
+            ctxLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+            ctxLabel.textColor = .labelColor
+            ctxStack.addArrangedSubview(ctxLabel)
+
+            let ctxResetBtn = NSButton(title: "重置", target: self, action: #selector(resetActiveToolEdits))
+            ctxResetBtn.bezelStyle = .rounded
+            ctxResetBtn.controlSize = .small
+            ctxStack.addArrangedSubview(ctxResetBtn)
+
+            let ctxDoneBtn = NSButton(title: "完成", target: self, action: #selector(exitActivePreviewToolMode))
+            ctxDoneBtn.bezelStyle = .rounded
+            ctxDoneBtn.controlSize = .small
+            ctxDoneBtn.bezelColor = .controlAccentColor
+            ctxStack.addArrangedSubview(ctxDoneBtn)
+
+            content.addSubview(ctxBanner)
 
             let divider = NSBox()
             divider.boxType = .separator
             divider.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(divider)
 
-            // 4. 精简底栏：元信息 + 拖拽出图芯片 + 操作按钮组
+            // 4. 宽敞清爽的底栏（尺寸状态已迁入窗口标题栏 subtitle，底栏不再互相挤压）
             let footer = NSStackView(); footer.orientation = .horizontal; footer.alignment = .centerY; footer.spacing = 8
             footer.translatesAutoresizingMaskIntoConstraints = false
 
-            let metaStack = NSStackView(); metaStack.orientation = .vertical; metaStack.alignment = .leading; metaStack.spacing = 2
             let sizeLabel = NSTextField(labelWithString: "")
-            sizeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-            sizeLabel.textColor = .labelColor
             let reasonLabel = NSTextField(labelWithString: "")
-            reasonLabel.font = .systemFont(ofSize: 11)
-            reasonLabel.textColor = .secondaryLabelColor
-            reasonLabel.lineBreakMode = .byTruncatingTail
-            reasonLabel.maximumNumberOfLines = 1
-            metaStack.addArrangedSubview(sizeLabel)
-            metaStack.addArrangedSubview(reasonLabel)
 
             let dragChip = DragExportChip(frame: .zero)
             dragChip.onPrepareDragFile = { [weak self] in self?.prepareTempDragFile() }
@@ -1191,6 +1519,12 @@ extension App: NSWindowDelegate {
                 }
             }
 
+            let openPreviewB = NSButton(title: "系统预览打开", target: self, action: #selector(openInSystemPreview))
+            openPreviewB.bezelStyle = .rounded
+            openPreviewB.image = NSImage(systemSymbolName: "arrow.up.forward.app", accessibilityDescription: nil)
+            openPreviewB.imagePosition = .imageLeading
+            openPreviewB.toolTip = "在 macOS「预览」中打开以添加箭头、文字批注或系统分享"
+
             let spacer = NSView()
             spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
             spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1201,7 +1535,7 @@ extension App: NSWindowDelegate {
 
             let recaptureB = NSButton(title: "重截", target: self, action: #selector(startNewCaptureWithConfirmation))
             recaptureB.bezelStyle = .rounded
-            recaptureB.toolTip = "重新框选（未保存长图将先确认）"
+            recaptureB.toolTip = "重新框选（未导出长图将先确认）"
             recaptureB.setAccessibilityLabel("重新框选截图")
 
             let copyB = NSButton(title: "复制", target: self, action: #selector(copyToClipboard))
@@ -1232,8 +1566,8 @@ extension App: NSWindowDelegate {
             saveB.keyEquivalentModifierMask = [.command]
             saveB.setAccessibilityLabel("保存截图")
 
-            footer.addArrangedSubview(metaStack)
             footer.addArrangedSubview(dragChip)
+            footer.addArrangedSubview(openPreviewB)
             footer.addArrangedSubview(spacer)
             footer.addArrangedSubview(discardB)
             footer.addArrangedSubview(recaptureB)
@@ -1247,13 +1581,15 @@ extension App: NSWindowDelegate {
                 scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
                 scroll.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor),
                 scroll.bottomAnchor.constraint(equalTo: divider.topAnchor),
+                ctxBanner.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                ctxBanner.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor, constant: 10),
+                ctxBanner.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -32),
                 divider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
                 divider.trailingAnchor.constraint(equalTo: content.trailingAnchor),
                 divider.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -10),
                 footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
                 footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
                 footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
-                metaStack.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
             ])
             if let vf = visibleFrame {
                 panel.setFrameOrigin(NSPoint(x: vf.midX - width / 2, y: vf.midY - height / 2))
@@ -1272,6 +1608,10 @@ extension App: NSWindowDelegate {
             previewTrimButton = trimBtn
             previewMosaicButton = mosaicBtn
             previewUndoButton = undoBtn
+            previewRedoButton = redoBtn
+            previewContextBanner = ctxBanner
+            previewContextLabel = ctxLabel
+            previewContextResetBtn = ctxResetBtn
             previewSegmentContainer = segStack
             previewSegmentPrevBtn = prevBtn
             previewSegmentNextBtn = nextBtn
@@ -1302,6 +1642,7 @@ extension App: NSWindowDelegate {
         previewMosaicButton?.state = .off
         previewCanvas?.trimMode = false
         previewCanvas?.mosaicMode = false
+        updatePreviewContextBanner()
         updatePreviewSaveButtonTitle()
 
         let clamped = min(max(0, currentSegmentIndex), max(0, segmentCount - 1))
@@ -1367,17 +1708,29 @@ extension App: NSWindowDelegate {
         if on {
             previewMosaicButton?.state = .off
             previewCanvas?.mosaicMode = false
-            let canTop = previewCanvas?.canTrimTop ?? true
-            let canBottom = previewCanvas?.canTrimBottom ?? true
-            if !canTop && !canBottom {
-                showToast("中间分段首尾均为拼接接缝（已锁定防断层），请切至首段或末段裁剪", symbol: "lock.fill", duration: 2.6)
-            } else if !canTop {
-                showToast("末段仅可裁切底部（顶边拼接接缝已锁定防断层）", symbol: "scissors", duration: 2.4)
-            } else if !canBottom {
-                showToast("首段仅可裁切顶部（底边拼接接缝已锁定防断层）", symbol: "scissors", duration: 2.4)
-            } else {
-                showToast("拖动图片顶部/底部蓝色裁切线即可修剪头尾", symbol: "scissors", duration: 2.2)
-            }
+            autoScrollToNearestTrimLineIfHidden()
+        }
+        updatePreviewContextBanner()
+    }
+
+    /// 用户在长图腰部点击「裁剪」时，若顶/底裁切线均不在当前可视视口内，自动平滑滚向最近的可裁切端，消除“点了没反应”的困惑。
+    private func autoScrollToNearestTrimLineIfHidden() {
+        guard let scroll = previewScroll, let canvas = previewCanvas, canvas.bounds.height > 1 else { return }
+        let visible = scroll.contentView.bounds
+        let topLineY = (1 - canvas.topTrimRatio) * canvas.bounds.height
+        let bottomLineY = canvas.bottomTrimRatio * canvas.bounds.height
+        let topVisible = canvas.canTrimTop && visible.insetBy(dx: 0, dy: 12).contains(NSPoint(x: visible.midX, y: topLineY))
+        let bottomVisible = canvas.canTrimBottom && visible.insetBy(dx: 0, dy: 12).contains(NSPoint(x: visible.midX, y: bottomLineY))
+        guard !topVisible && !bottomVisible else { return }
+
+        if canvas.canTrimTop && canvas.canTrimBottom {
+            let distTop = abs(topLineY - visible.midY)
+            let distBottom = abs(bottomLineY - visible.midY)
+            scrollPreviewJump(toTop: distTop <= distBottom)
+        } else if canvas.canTrimTop {
+            scrollPreviewJump(toTop: true)
+        } else if canvas.canTrimBottom {
+            scrollPreviewJump(toTop: false)
         }
     }
 
@@ -1387,12 +1740,8 @@ extension App: NSWindowDelegate {
         if on {
             previewTrimButton?.state = .off
             previewCanvas?.trimMode = false
-            showToast("在图片上按住鼠标拖框打码，⌘Z 可撤销", symbol: "checkerboard.rectangle", duration: 2.2)
         }
-    }
-
-    @objc private func undoMosaic() {
-        previewCanvas?.undoLastMosaic()
+        updatePreviewContextBanner()
     }
 
     private func applyPreviewImage(_ image: CGImage, at index: Int) {
@@ -1404,7 +1753,7 @@ extension App: NSWindowDelegate {
         canvas.cgImage = image
         canvas.applyEdits(restoredEdits)
         canvas.isInteractionEnabled = true
-        previewUndoButton?.isHidden = restoredEdits.mosaicRects.isEmpty
+        updatePreviewUndoRedoButtons()
 
         updatePreviewMetaLabels()
         layoutPreview()
@@ -1522,12 +1871,43 @@ extension App: NSWindowDelegate {
 
     private func setPreviewZoom(_ mode: PreviewZoom) {
         previewZoom = mode
-        previewZoomControl?.selectedSegment = mode.rawValue
+        if mode.rawValue <= 2 {
+            previewZoomControl?.selectedSegment = mode.rawValue
+        } else {
+            previewZoomControl?.selectedSegment = -1
+        }
+        layoutPreview(keepPosition: true)
+    }
+
+    private func currentEffectivePreviewScale(for img: CGImage) -> CGFloat {
+        let dpr = max(1.0, previewWindow?.backingScaleFactor ?? targetPreviewScreen()?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        let nativeScale = 1.0 / dpr
+        switch previewZoom {
+        case .fitWidth:
+            let availW = max(80, (previewScroll?.contentSize.width ?? 760) - 28)
+            return min(nativeScale, max(0.05, availW / CGFloat(img.width)))
+        case .actual:
+            return nativeScale
+        case .double:
+            return 2.0 / dpr
+        case .custom:
+            return min(3.0 / dpr, max(0.05, previewCustomScale))
+        }
+    }
+
+    private func applyTrackpadMagnification(delta: CGFloat) {
+        guard let img = previewCanvas?.cgImage, img.width > 0 else { return }
+        let dpr = max(1.0, previewWindow?.backingScaleFactor ?? targetPreviewScreen()?.backingScaleFactor ?? 2.0)
+        let base = currentEffectivePreviewScale(for: img)
+        previewCustomScale = min(3.0 / dpr, max(0.08, base * (1.0 + delta)))
+        previewZoom = .custom
+        previewZoomControl?.selectedSegment = -1
         layoutPreview(keepPosition: true)
     }
 
     private func stepPreviewZoom(_ delta: Int) {
-        let next = min(2, max(0, previewZoom.rawValue + delta))
+        let baseIdx = previewZoom == .custom ? 1 : previewZoom.rawValue
+        let next = min(2, max(0, baseIdx + delta))
         if let mode = PreviewZoom(rawValue: next) { setPreviewZoom(mode) }
     }
 
@@ -1541,18 +1921,7 @@ extension App: NSWindowDelegate {
             let range = canvas.frame.height - clip.bounds.height
             fraction = range > 0 ? clip.bounds.origin.y / range : 0
         }
-        let dpr = max(1.0, previewWindow?.backingScaleFactor ?? targetPreviewScreen()?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
-        let nativeScale = 1.0 / dpr
-        let scale: CGFloat
-        switch previewZoom {
-        case .fitWidth:
-            let fitScale = max(0.05, (scroll.contentSize.width - 28) / CGFloat(img.width))
-            scale = min(nativeScale, fitScale)
-        case .actual:
-            scale = nativeScale
-        case .double:
-            scale = 2.0 / dpr
-        }
+        let scale = currentEffectivePreviewScale(for: img)
         let imgW = (CGFloat(img.width) * scale).rounded()
         let imgH = (CGFloat(img.height) * scale).rounded()
         let xOrigin: CGFloat = imgW < scroll.contentSize.width ? floor((scroll.contentSize.width - imgW) / 2) : 0
@@ -1582,9 +1951,13 @@ extension App: NSWindowDelegate {
     }
 
     func clearResult() {
+        dismissFloatingThumbnail(silent: true)
+        floatingThumbCachedURL = nil
+        floatingThumbCachedFormat = nil
         clearSealedSegments()
         stitchSession.reset(); cachedStitchedImage = nil; stopReason = ""
         segmentEdits.removeAll()
+        resetPreviewUndoHistory()
         captureSaveToken &+= 1
         deliveryState = .unexported
         deliveredSegments.removeAll()
@@ -1826,6 +2199,13 @@ extension App: NSWindowDelegate {
                     pb.setData(pngData, forType: .png)
                     if shouldMarkSaved(saveToken: copyToken, currentToken: self.captureSaveToken) {
                         self.markSegmentDelivered(idx)
+                    }
+                    let wasFloatingStickerVisible = (self.floatingThumbnailPanel?.isVisible == true)
+                    if wasFloatingStickerVisible {
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 240_000_000)
+                            self.dismissFloatingThumbnail(silent: true)
+                        }
                     }
                     let label = isMulti ? "第 \(idx + 1) 段（\(finalW) × \(finalH)）" : "\(finalW) × \(finalH)"
                     Log.write("copied \(label) to clipboard (\(pngData.count) bytes)")

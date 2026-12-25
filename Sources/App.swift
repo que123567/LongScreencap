@@ -103,6 +103,17 @@ struct SegmentEdits: Equatable, Sendable {
     var toastTask: Task<Void, Never>?
     var toastActionHandler: (() -> Void)?
     var permissionPanel: NSPanel?
+    var floatingThumbnailPanel: NSPanel?
+    var floatingThumbPrewarmTask: Task<Void, Never>?
+    var floatingThumbCachedURL: URL?
+    var floatingThumbCachedFormat: ExportFormat?
+    var floatingThumbCachedToken: UInt64 = 0
+    var selectionAutoStart = true
+    var postCapturePresentation: PostCapturePresentation = .floatingThumbnail
+    var didAutoFallbackToManual = false
+    var currentCaptureUUID = UUID()
+    var recentHistoryItems: [RecentCaptureRecord] = []
+    var tempHistoryDir: URL?
     var previewWindow: NSPanel?, previewImage: NSImageView?, previewScroll: NSScrollView?, previewSizeLabel: NSTextField!, previewReasonLabel: NSTextField?
     var statusHeader: NSMenuItem?
     var menuBadgeView: NSView?
@@ -185,6 +196,13 @@ struct SegmentEdits: Equatable, Sendable {
         }
         let savedDistance = UserDefaults.standard.object(forKey:"scrollDistancePercent") as? Double ?? 50
         let percent = min(85,max(25,savedDistance)); scrollFraction = percent / 100
+        selectionAutoStart = !UserDefaults.standard.bool(forKey: "manualConfirmSelection")
+        if let rawPost = UserDefaults.standard.string(forKey: "postCapturePresentation"),
+           let mode = PostCapturePresentation(rawValue: rawPost) {
+            postCapturePresentation = mode
+        } else {
+            postCapturePresentation = .floatingThumbnail
+        }
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let context else { return OSStatus(eventNotHandledErr) }
@@ -253,5 +271,6 @@ struct SegmentEdits: Equatable, Sendable {
             try? FileManager.default.removeItem(at: url)
         }
         recentTempDragURLs.removeAll()
+        cleanupRecentHistoryOnQuit()
     }
 }
