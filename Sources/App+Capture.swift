@@ -5,10 +5,74 @@ import Carbon
 // 框选、自动/手动滚动和截图生命周期。
 extension App {
     private static let autoScrollTag: Int64 = 0x4C534352
+    /// 判断当前采集是否已产生有效滚动拼接（超过单帧首图或已有落盘分段）。
+    var hasEffectiveStitchedDisplacement: Bool {
+        !sealedSegments.isEmpty || !sealTasks.isEmpty || stitcher.partCount > 1 || stitchSession.currentOffset > 0
+    }
+
     @objc func discard() {
         guard canDiscardCapture(capturing: capturing, stopping: stopping, hasCapture: hasCapture) else { return }
         discardPending = true
         if capturing { stopCapture() } else { clearResult(); setStatus("已放弃当前截图。"); show() }
+    }
+
+    /// 采集期快捷键完成/取消分发：尚未发生任何滚动位移时按 Esc 直接安静取消，不弹单帧废图预览；已拼接内容后按 Esc 或 ⌘⇧X 完成。
+    func handleStopHotkey(isEscape: Bool) {
+        guard capturing else { return }
+        if isEscape && !hasEffectiveStitchedDisplacement {
+            discardPending = true
+            stopReason = "未发生滚动，已取消"
+            stopCapture()
+            return
+        }
+        stopReason = "已按快捷键停止"
+        finish()
+    }
+
+    /// 前台应用切换即时响应：切走时立刻注销停止热键、隐藏选区呼吸框并把 HUD 收折为紧凑暂停胶囊，切回时自动恢复。
+    func handleWorkspaceActiveAppChanged() {
+        guard capturing, let targetPID = targetApp?.processIdentifier else { return }
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if frontPID != targetPID {
+            unregisterStopHotkeys()
+            disarmHUDDiscard()
+            captureBorderWindow?.orderOut(nil)
+            setHUDSpinnerVisible(false)
+            setHUDAppSwitchCollapsed(true)
+            updateHUDModeAppearance(paused: true)
+            setStatus("已暂停 · 切回目标窗口自动继续")
+        } else {
+            registerStopHotkeys()
+            captureBorderWindow?.orderFrontRegardless()
+            setHUDAppSwitchCollapsed(false)
+            updateHUDModeAppearance(paused: false)
+            setStatus(sessionAutomatic ? "自动滚动中 · 上滚转手动 · Esc 完成" : "下滚继续 · 上滚缩短 · Esc 完成")
+        }
+    }
+
+    /// 轻量检测目标窗口是否发生了纯平移（未改变窗口尺寸）：若是则同步更新滚轮投递点与外部呼吸框，避免轻微挪窗后滚轮脱靶。
+    func syncTargetWindowTranslationIfNeeded() {
+        guard targetWindowID != 0,
+              let infoList = CGWindowListCopyWindowInfo([.optionIncludingWindow], targetWindowID) as? [[String: Any]],
+              let info = infoList.first,
+              let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+              let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { return }
+        guard abs(cgRect.width - captureWindowSize.width) <= 1.5,
+              abs(cgRect.height - captureWindowSize.height) <= 1.5 else { return }
+        let dx = cgRect.origin.x - targetWindowInitialCGOrigin.x
+        let dy = cgRect.origin.y - targetWindowInitialCGOrigin.y
+        let nextScroll = CGPoint(x: initialScrollPoint.x + dx, y: initialScrollPoint.y + dy)
+        let nextSel = NSRect(
+            x: initialSelectionScreenRect.origin.x + dx,
+            y: initialSelectionScreenRect.origin.y - dy,
+            width: initialSelectionScreenRect.width,
+            height: initialSelectionScreenRect.height
+        )
+        if hypot(nextScroll.x - scrollPoint.x, nextScroll.y - scrollPoint.y) >= 1.5 {
+            scrollPoint = nextScroll
+            captureSelectionScreenRect = nextSel
+            repositionCaptureBorder()
+        }
     }
 
     /// 停止接收新帧后保持 stopping，直到队列清空、异步流停止。
@@ -26,8 +90,7 @@ extension App {
         buildStatusMenu()
     }
 
-    // 停止类热键只在截取中注册；切到其他应用时注销，
-    // 让 Esc 在那里恢复正常功能。重复调用是幂等的。
+    // 停止与放弃热键只在截取中且目标应用位于前台时注册；切到其他应用时立即注销，让 Esc / ⌘. 在前台应用里恢复正常功能。
     func registerStopHotkeys() {
         if hotKey == nil {
             RegisterEventHotKey(UInt32(kVK_ANSI_X), UInt32(cmdKey | shiftKey), EventHotKeyID(signature:0x4C534352,id:1), GetApplicationEventTarget(), 0, &hotKey)
@@ -35,11 +98,15 @@ extension App {
         if escapeHotKey == nil {
             RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature:0x4C534352,id:2), GetApplicationEventTarget(), 0, &escapeHotKey)
         }
+        if discardHotKey == nil {
+            RegisterEventHotKey(UInt32(kVK_ANSI_Period), UInt32(cmdKey), EventHotKeyID(signature:0x4C534352,id:5), GetApplicationEventTarget(), 0, &discardHotKey)
+        }
     }
 
     func unregisterStopHotkeys() {
         if let hotKey { UnregisterEventHotKey(hotKey); self.hotKey = nil }
         if let escapeHotKey { UnregisterEventHotKey(escapeHotKey); self.escapeHotKey = nil }
+        if let discardHotKey { UnregisterEventHotKey(discardHotKey); self.discardHotKey = nil }
     }
 
     @objc func startNewCapture() {
@@ -113,17 +180,66 @@ extension App {
             selectArea()
             return
         }
-        phase = .selecting
-        startCapture(on: screen, localRect: lastRect)
+
+        // 校验上次选区处的顶层窗口是否仍属于同一目标应用且未越界；若窗口已挪动或切了别的应用，自动降级为预填上次选区的微调遮罩。
+        let guides = visibleWindowGuides(for: screen)
+        let center = NSPoint(x: lastRect.midX, y: lastRect.midY)
+        let tol = SelectionView.windowEdgeTolerance
+        if let topGuide = guides.first(where: { $0.rect.contains(center) }) {
+            let sameApp: Bool
+            if let expectedBundle = lastTargetBundleID, let actualBundle = topGuide.bundleID {
+                sameApp = (expectedBundle == actualBundle)
+            } else if let expectedName = lastTargetAppName {
+                sameApp = (expectedName == topGuide.appName)
+            } else {
+                sameApp = true
+            }
+            let fitsInside = lastRect.minX >= topGuide.rect.minX - tol &&
+                lastRect.minY >= topGuide.rect.minY - tol &&
+                lastRect.maxX <= topGuide.rect.maxX + tol &&
+                lastRect.maxY <= topGuide.rect.maxY + tol
+            if sameApp && fitsInside {
+                phase = .selecting
+                startCapture(on: screen, localRect: lastRect)
+                return
+            }
+        }
+        openSelectionOverlays(
+            prefillRect: lastRect,
+            prefillScreenID: screenID,
+            warning: "目标窗口已移动或切换，请确认或微调上次选区后按 Enter 开始"
+        )
     }
 
     @objc func switchToManualDuringCapture() {
         guard capturing && sessionAutomatic else { return }
         sessionAutomatic = false
+        upwardScrollAccumPt = 0
         activeSession?.buffersFrames = true
+        setHUDSpinnerVisible(false)
         updateHUDModeAppearance(paused: false)
-        setStatus("已切为手动 · 上滚缩短，下滚继续 · Esc 完成")
+        setStatus("已切为手动 · 上滚缩短，下滚继续 · 可点「继续自动」")
         Log.write("user switched to manual during capture")
+        buildStatusMenu()
+    }
+
+    @objc func resumeAutoDuringCapture() {
+        guard capturing && !sessionAutomatic else { return }
+        guard AXIsProcessTrusted() else {
+            showToast("自动滚动需要辅助功能权限，请在系统设置中开启", symbol: "lock.shield")
+            showPermissionGuide(.accessibility)
+            return
+        }
+        sessionAutomatic = true
+        manualResumeRequested = true
+        upwardScrollAccumPt = 0
+        activeSession?.buffersFrames = false
+        disarmHUDDiscard()
+        updateCaptureBorderWarning(nil)
+        updateHUDModeAppearance(paused: false)
+        setStatus("已恢复自动滚动 · 上滚转手动 · Esc 完成")
+        targetApp?.activate(options: [])
+        Log.write("user resumed automatic scrolling during capture")
         buildStatusMenu()
     }
 
@@ -145,12 +261,21 @@ extension App {
             showPermissionGuide(.accessibility)
             return
         }
+        openSelectionOverlays()
+    }
+
+    func openSelectionOverlays(prefillRect: NSRect? = nil, prefillScreenID: CGDirectDisplayID? = nil, warning: String? = nil) {
         phase = .selecting
         let mouseLoc = NSEvent.mouseLocation
         var activeOverlay: SelectionWindow?
         for screen in NSScreen.screens {
             let win = showRegionSelector(screen)
-            if NSMouseInRect(mouseLoc, screen.frame, false) {
+            let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            if let prefillRect, let prefillScreenID, screenID == prefillScreenID,
+               let view = win.contentView as? SelectionView {
+                view.prefillSelection(prefillRect, warning: warning)
+                activeOverlay = win
+            } else if activeOverlay == nil, NSMouseInRect(mouseLoc, screen.frame, false) {
                 activeOverlay = win
             }
         }
@@ -183,7 +308,8 @@ extension App {
             let localY = displayBounds.height - (cgRect.maxY - displayBounds.minY)
             let localRect = NSRect(x: localX, y: localY, width: cgRect.width, height: cgRect.height)
             let appName = (info[kCGWindowOwnerName as String] as? String) ?? "目标窗口"
-            guides.append(WindowGuide(rect: localRect, appName: appName))
+            let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            guides.append(WindowGuide(rect: localRect, appName: appName, bundleID: bundleID, ownerPID: pid))
         }
         return guides
     }
@@ -286,9 +412,15 @@ extension App {
                 if self.targetApp == nil, let ownerPID = targetWindow.owningApplication?.processID {
                     self.targetApp = NSRunningApplication(processIdentifier: ownerPID)
                 }
-                // 记住本次合法选区，供「按上次选区再截一次 (⌘⇧R)」复用。
+                // 记住本次合法选区与目标应用身份，供「按上次选区再截一次 (⌘⇧8)」复核复用。
                 self.lastSelectionRect = rect
                 self.lastSelectionScreenID = id
+                self.lastTargetBundleID = self.targetApp?.bundleIdentifier ?? targetWindow.owningApplication?.bundleIdentifier
+                self.lastTargetAppName = targetWindow.owningApplication?.applicationName ?? self.targetApp?.localizedName
+                self.targetWindowID = targetWindow.windowID
+                self.targetWindowInitialCGOrigin = targetWindow.frame.origin
+                self.initialSelectionScreenRect = self.captureSelectionScreenRect
+                self.initialScrollPoint = self.scrollPoint
                 // Capture the window's own surface, not the composited desktop.
                 // Overlapping HUD/preview windows cannot become part of the frame.
                 self.captureCrop = crop
@@ -318,15 +450,30 @@ extension App {
         event?.post(tap: .cghidEventTap)
     }
 
-    /// 自动滚动时第一下手动上滚就停止发送滚轮事件，即使两次采样间净位移仍向下。
+    /// 自动滚动时侦测用户主动上滚以切为手动模式；加入 350ms 窗口内 ≥ 12pt 的防抖死区，过滤触控板指尖驻留微颤。
     private func observeUpwardScroll() -> Any? {
         NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self, self.capturing, self.sessionAutomatic,
-                  event.scrollingDeltaY > 0,
                   event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Self.autoScrollTag,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == self.targetApp?.processIdentifier
             else { return }
-            self.switchToManualDuringCapture()
+            let now = event.timestamp
+            if event.scrollingDeltaY <= 0 {
+                if event.scrollingDeltaY < -2 {
+                    self.upwardScrollAccumPt = 0
+                }
+                return
+            }
+            if now - self.lastUpwardScrollTs > 0.35 {
+                self.upwardScrollAccumPt = 0
+            }
+            self.lastUpwardScrollTs = now
+            let dyPt = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : (event.scrollingDeltaY * 10.0)
+            self.upwardScrollAccumPt += dyPt
+            if self.upwardScrollAccumPt >= 12.0 {
+                self.upwardScrollAccumPt = 0
+                self.switchToManualDuringCapture()
+            }
         }
     }
 
@@ -456,7 +603,7 @@ extension App {
             return SealedSegment(fileURL: fileURL, width: img.width, height: img.height)
         }
         sealTasks.append(writeTask)
-        setStatus("已自动切入第 \(partNo + 1) 段（前 \(partNo) 段已落盘）")
+        showHUDSealNotice("✓ 第 \(partNo) 段已落盘，继续第 \(partNo + 1) 段")
         return true
     }
 
@@ -488,11 +635,12 @@ extension App {
         deliveryState = .unexported
         deliveredSegments.removeAll()
         discardPending = false
+        manualResumeRequested = false
+        upwardScrollAccumPt = 0
         sessionAutomatic = useAutomatic ?? automatic
         let legacyPace = UserDefaults.standard.bool(forKey: AutoScrollPacer.legacyPaceDefaultsKey)
         phase = .capturing; stopReason = ""
         Log.write("begin mode=\(sessionAutomatic ? "auto" : "manual") fps=\(frameRate) fraction=\(scrollFraction) legacyPace=\(legacyPace) crop=\(captureCrop)")
-        paceControl?.isEnabled = false
         buildStatusMenu()
         showHUD()
         targetApp?.activate(options: [])
@@ -512,7 +660,7 @@ extension App {
         session.cropInPoints = captureCrop
         session.windowSize = captureWindowSize
         task = Task {
-            let wheelMonitor = sessionAutomatic ? observeUpwardScroll() : nil
+            let wheelMonitor = observeUpwardScroll()
             var captureFailedError: Error?
             do {
                 guard let filter, let config else { throw NSError(domain: "LongScreenshot", code: 1, userInfo: [NSLocalizedDescriptionKey: "缺少截图区域"]) }
@@ -524,23 +672,37 @@ extension App {
                 var isPaused = false
                 let startedNs = DispatchTime.now().uptimeNanoseconds
                 while !Task.isCancelled && (capturing || (stopping && !sessionAutomatic)) {
+                    if manualResumeRequested {
+                        manualResumeRequested = false
+                        unchanged = 0
+                        failures = 0
+                        unstable = 0
+                        pacer = AutoScrollPacer(scrollFraction: scrollFraction, legacyPace: legacyPace)
+                    }
                     if capturing, let targetApp, NSWorkspace.shared.frontmostApplication?.processIdentifier != targetApp.processIdentifier {
-                        // 切走目标应用时注销停止热键，让 Esc 在前台应用里恢复正常功能；200ms 轮询实现切回即续。
                         unregisterStopHotkeys()
                         if !isPaused {
                             isPaused = true
                             pacer.scrollSentNs = nil
                             pacer.seqBeforeScroll = nil
                             pacer.recordNonForwardStep()
+                            captureBorderWindow?.orderOut(nil)
+                            setHUDSpinnerVisible(false)
+                            setHUDAppSwitchCollapsed(true)
                             updateHUDModeAppearance(paused: true)
-                            setStatus("已暂停 · 返回目标窗口继续")
+                            setStatus("已暂停 · 切回目标窗口自动继续")
                         }
-                        try await Task.sleep(nanoseconds: 200_000_000)
+                        try await Task.sleep(nanoseconds: 150_000_000)
                         continue
                     }
                     if isPaused {
                         isPaused = false
+                        captureBorderWindow?.orderFrontRegardless()
+                        setHUDAppSwitchCollapsed(false)
                         updateHUDModeAppearance(paused: false)
+                    }
+                    if capturing {
+                        syncTargetWindowTranslationIfNeeded()
                     }
                     if shouldHoldStopHotkeys(
                         capturing: capturing,
@@ -626,11 +788,16 @@ extension App {
                                 Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: "microRev(\(r))", metrics: metrics, stitchMs: stitchMs, activeStepMs: activeMs, padMs: 0))
                             }
                             unchanged += 1
-                            if unchanged >= (stitcher.partCount > 1 ? 5 : 6) {
+                            let limit = (snapshotMetrics?.receivedNewFrame == false) ? 4 : (stitcher.partCount > 1 ? 5 : 6)
+                            if unchanged >= limit {
                                 stopReason = "已滚到底部，自动结束"
                                 finish(); break
                             }
-                            try await Task.sleep(nanoseconds: 220_000_000)
+                            if unchanged >= 2 && !stopping {
+                                setHUDSpinnerVisible(true)
+                                setStatus("正在确认底部… (\(unchanged)/\(limit)) · Esc 立即完成")
+                            }
+                            try await Task.sleep(nanoseconds: 200_000_000)
                             continue
                         }
                         if sessionAutomatic, analysis.rollbackDistance != nil, !wasRecovering {
@@ -686,11 +853,18 @@ extension App {
                         cachedStitchedImage = nil
                         if sessionAutomatic { pacer.recordNonForwardStep() }
                         unchanged = wasRecovering ? 0 : unchanged + 1
-                        if sessionAutomatic && unchanged >= (stitcher.partCount > 1 ? 5 : 6) {
+                        let limit = (snapshotMetrics?.receivedNewFrame == false) ? 4 : (stitcher.partCount > 1 ? 5 : 6)
+                        if sessionAutomatic && unchanged >= limit {
                             if let metrics = snapshotMetrics {
                                 Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: outcomeTag, metrics: metrics, stitchMs: stitchMs, activeStepMs: activeStepMs, padMs: 0))
                             }
-                            stopReason = stitcher.partCount > 1 ? "已滚到底部，自动结束" : "区域未发生滚动，请确认选中的是可滚动内容"
+                            if hasEffectiveStitchedDisplacement {
+                                stopReason = "已滚到底部，自动结束"
+                            } else {
+                                // 区域完全未发生滚动位移：静默丢弃单帧废图并仅弹 Toast 提示，不弹无意义预览或点亮未导出蓝点。
+                                stopReason = "区域未发生滚动，请确认选中的是可滚动内容"
+                                discardPending = true
+                            }
                             finish(); break
                         }
                     case .periodicConflict, .noMatch:
@@ -741,7 +915,16 @@ extension App {
                     pacer.recovery.recovered()
                     cachedStitchedImage = nil
                     updateCaptureProgress()
-                    setStatus(sessionAutomatic ? "自动滚动中 · 上滚转手动 · Esc 完成" : "下滚继续 · 上滚缩短 · Esc 完成")
+                    if !stopping {
+                        if sessionAutomatic && unchanged >= 2 {
+                            let limit = (snapshotMetrics?.receivedNewFrame == false) ? 4 : (stitcher.partCount > 1 ? 5 : 6)
+                            setHUDSpinnerVisible(true)
+                            setStatus("正在确认底部… (\(unchanged)/\(limit)) · Esc 立即完成")
+                        } else {
+                            setHUDSpinnerVisible(false)
+                            setStatus(sessionAutomatic ? "自动滚动中 · 上滚转手动 · Esc 完成" : "下滚继续 · 上滚缩短 · Esc 完成")
+                        }
+                    }
                     guard sessionAutomatic else { continue }
                     let padNs = pacer.remainingIntervalNs()
                     if let metrics = snapshotMetrics {
@@ -779,6 +962,7 @@ extension App {
             }
             self.activeSession = nil
             self.filter = nil
+            self.targetWindowID = 0
             // 等待所有后台分段写盘完成，确保预览和批量保存拿到完整分段列表。
             let pendingSeals = sealTasks
             sealTasks.removeAll()
@@ -792,14 +976,22 @@ extension App {
             phase = .idle
             Log.write("capture ended reason=\"\(stopReason)\" segments=\(segmentCount) height=\(overallTotalHeight)")
             task = nil
-            paceControl?.isEnabled = automatic
             hideHUD()
             buildStatusMenu()
             if discardPending {
+                let quietReason = stopReason
                 discardPending = false
                 clearResult()
                 show()
-                setStatus("已放弃当前截图。")
+                if quietReason == "区域未发生滚动，请确认选中的是可滚动内容" {
+                    setStatus(quietReason)
+                    showToast(quietReason, symbol: "exclamationmark.triangle", duration: 3.4)
+                } else if quietReason == "未发生滚动，已取消" {
+                    setStatus("已取消截图。")
+                    showToast("未发生滚动，已取消截图", symbol: "xmark.circle", duration: 1.8)
+                } else {
+                    setStatus("已放弃当前截图。")
+                }
                 return
             }
             show()
@@ -833,7 +1025,6 @@ extension App {
     @objc func finish() {
         guard capturing else { return }
         if stopReason.isEmpty { stopReason = "已手动停止" }
-        setStatus(stopReason)
         stopCapture()
     }
 }

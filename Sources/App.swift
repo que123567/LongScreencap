@@ -70,18 +70,32 @@ struct SegmentEdits: Equatable, Sendable {
     var captureSelectionScreenRect = NSRect.zero
     var lastSelectionRect: NSRect?
     var lastSelectionScreenID: CGDirectDisplayID?
+    var lastTargetBundleID: String?
+    var lastTargetAppName: String?
+    // 采集期目标窗口平移跟踪基准（仅纯平移时跟随更新滚轮落点与外部呼吸框）。
+    var targetWindowID: CGWindowID = 0
+    var targetWindowInitialCGOrigin: CGPoint = .zero
+    var initialSelectionScreenRect: NSRect = .zero
+    var initialScrollPoint: CGPoint = .zero
     // 框选确认后若因缺辅助功能权限弹出引导，暂存选区供“改用手动开始”直接沿用。
     var pendingPermissionSelection: (screenID: CGDirectDisplayID, localRect: NSRect)?
     var frameRate = 60
     var exportFormat: ExportFormat = .jpeg
-    var paceContainerView: NSView?
-    var paceControl: NSSegmentedControl?
-    var paceValueLabel: NSTextField?
-    var paceHintLabel: NSTextField?
     var hud: HUDWindow?
     var hudStatus: NSTextField!, hudProgress: NSTextField!, hudThumb: NSImageView!, hudPlaceholder: NSTextField!
     var hudDot: NSView?, hudModeBadge: NSTextField?, hudManualButton: NSButton?
-    // 按钮栈和缩略图盒高度约束：窗口随缩略图增高时用来保证按钮始终可见。
+    var hudSpinner: NSProgressIndicator?
+    var hudSealBanner: NSTextField?
+    var hudSealTask: Task<Void, Never>?
+    var hudDiscardButton: NSButton?
+    var hudDiscardArmed = false
+    var hudDiscardResetTask: Task<Void, Never>?
+    var hudCollapseButton: NSButton?
+    var hudThumbBox: NSView?
+    var hudTailOverflowLabel: NSTextField?
+    var hudUserCollapsed = false
+    var hudAppSwitchCollapsed = false
+    // 按钮栈和缩略图盒高度约束：主操作顶部锚定，缩略图在下方做恒宽末尾跟随。
     var hudButtons: NSStackView!, hudThumbHeight: NSLayoutConstraint?
     var captureBorderWindow: HUDWindow?
     var captureBorderView: CaptureBorderView?
@@ -133,6 +147,11 @@ struct SegmentEdits: Equatable, Sendable {
     var repeatHotKey: EventHotKeyRef?
     var hotKey: EventHotKeyRef?
     var escapeHotKey: EventHotKeyRef?
+    var discardHotKey: EventHotKeyRef?
+    var appSwitchObserver: NSObjectProtocol?
+    var upwardScrollAccumPt: CGFloat = 0
+    var lastUpwardScrollTs: TimeInterval = 0
+    var manualResumeRequested = false
     var stopReason = ""
     // 生命周期：空闲/等待保存 → 框选 → 采集中 → 停止清理 → 空闲。
     // 单一枚举代替多个布尔，非法组合（框选中又在停止清理）在编译期就无法表示。
@@ -171,33 +190,50 @@ struct SegmentEdits: Equatable, Sendable {
             guard let context else { return OSStatus(eventNotHandledErr) }
             var key = EventHotKeyID()
             guard let event, GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr else { return OSStatus(eventNotHandledErr) }
+            var handled = false
             MainActor.assumeIsolated {
                 let owner = Unmanaged<App>.fromOpaque(context).takeUnretainedValue()
                 if key.id == 3 {
+                    handled = true
                     owner.item.menu?.cancelTracking()
                     owner.selectArea()
                 } else if key.id == 4 {
+                    handled = true
                     owner.item.menu?.cancelTracking()
                     owner.repeatLastCapture()
                 } else {
-                    // 停止热键随前台应用动态注册/注销；这里是注销竞态的兜底，
-                    // 仅在目标应用明确且处于前台时响应，防止 targetApp 为空或切走应用时误停。
+                    // 停止与放弃热键随前台应用动态注册/注销；未命中时返回 eventNotHandledErr，绝不吞掉前台应用的 Esc。
                     guard shouldHoldStopHotkeys(
                         capturing: owner.capturing,
                         targetPID: owner.targetApp?.processIdentifier,
                         frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
                     ) else { return }
-                    owner.stopReason = "已按快捷键停止"; owner.finish()
+                    handled = true
+                    if key.id == 5 {
+                        owner.requestHUDDiscard(viaHotkey: true)
+                    } else {
+                        owner.handleStopHotkey(isEscape: key.id == 2)
+                    }
                 }
             }
-            return noErr
+            return handled ? noErr : OSStatus(eventNotHandledErr)
         }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), nil)
         let shortcutResult = RegisterEventHotKey(UInt32(kVK_ANSI_9), UInt32(cmdKey | shiftKey), EventHotKeyID(signature:0x4C534352,id:3), GetApplicationEventTarget(), 0, &startHotKey)
         if shortcutResult != noErr {
             setStatus("⌘⇧9 注册失败，可能已被其他应用占用；仍可从菜单开始。")
             showToast("快捷键 ⌘⇧9 被占用，可从菜单栏启动", symbol: "exclamationmark.triangle")
         }
-        _ = RegisterEventHotKey(UInt32(kVK_ANSI_R), UInt32(cmdKey | shiftKey), EventHotKeyID(signature:0x4C534352,id:4), GetApplicationEventTarget(), 0, &repeatHotKey)
+        // 使用 ⌘⇧8 作为「按上次选区再截一次」全局热键，避免占用浏览器高频强制刷新 ⌘⇧R。
+        _ = RegisterEventHotKey(UInt32(kVK_ANSI_8), UInt32(cmdKey | shiftKey), EventHotKeyID(signature:0x4C534352,id:4), GetApplicationEventTarget(), 0, &repeatHotKey)
+        appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleWorkspaceActiveAppChanged()
+            }
+        }
         buildStatusMenu()
         show()
     }
@@ -205,6 +241,10 @@ struct SegmentEdits: Equatable, Sendable {
     @objc func show() { buildStatusMenu() }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let obs = appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appSwitchObserver = nil
+        }
         if let dir = tempSegmentDir {
             try? FileManager.default.removeItem(at: dir)
             tempSegmentDir = nil

@@ -1,9 +1,11 @@
 import Cocoa
 
-/// 目标屏幕局部坐标（Cocoa 左下原点）下的可见普通窗口信息，用于框选时高亮边界与实时越界检测。
+/// 目标屏幕局部坐标（Cocoa 左下原点）下的可见普通窗口信息，用于框选时高亮边界、越界检测与重截目标校验。
 struct WindowGuide {
     let rect: NSRect
     let appName: String
+    var bundleID: String? = nil
+    var ownerPID: pid_t = 0
 }
 
 // 框选覆盖层只处理输入、窗口边界引导与微调绘制，不申请权限或管理采集会话。
@@ -127,6 +129,21 @@ final class SelectionView: NSView {
         warningText = nil
         warningReset?.cancel()
         hideConfirmBar()
+        needsDisplay = true
+    }
+
+    /// 预填历史选区并直接进入微调态（供 ⌘⇧8 侦测到目标窗口位移/切换时安全降级复核）。
+    func prefillSelection(_ rect: NSRect, warning: String? = nil) {
+        let clamped = rect.intersection(bounds)
+        guard clamped.width >= 100, clamped.height >= 100 else { return }
+        selection = clamped
+        hoveredWindow = windowContaining(NSPoint(x: clamped.midX, y: clamped.midY))
+        isAdjusting = true
+        dragMode = .none
+        showConfirmBar()
+        if let warning {
+            showWarning(warning)
+        }
         needsDisplay = true
     }
 

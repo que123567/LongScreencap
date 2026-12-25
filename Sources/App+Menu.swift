@@ -20,34 +20,6 @@ final class AdaptiveEffectView: NSVisualEffectView {
     }
 }
 
-/// 菜单内嵌轻底分组卡片：随系统深浅色自动刷新背景与描边，明确参数从属关系。
-private final class MenuCardView: NSView {
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.borderWidth = 1
-        updateAppearanceColors()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateAppearanceColors()
-    }
-
-    private func updateAppearanceColors() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer?.backgroundColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.07)
-            : NSColor.black.withAlphaComponent(0.045)).cgColor
-        layer?.borderColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.11)
-            : NSColor.black.withAlphaComponent(0.07)).cgColor
-    }
-}
-
 enum PermissionGuideKind {
     case accessibility
     case screenCapture
@@ -78,20 +50,19 @@ extension App: NSMenuDelegate {
         return 2
     }
 
-    @objc func changeScrollPace(_ sender: NSSegmentedControl) {
-        guard automatic && !capturing && !selecting && !stopping else { return }
-        let idx = min(max(0, sender.selectedSegment), scrollPacePresets.count - 1)
+    @objc func selectScrollPaceMenuItem(_ sender: NSMenuItem) {
+        guard !capturing && !selecting && !stopping else { return }
+        let idx = min(max(0, sender.tag), scrollPacePresets.count - 1)
         let preset = scrollPacePresets[idx]
         scrollFraction = Double(preset.percent) / 100.0
         UserDefaults.standard.set(Double(preset.percent), forKey: "scrollDistancePercent")
-        paceValueLabel?.stringValue = "\(preset.title) · \(preset.percent)%"
-        paceHintLabel?.stringValue = preset.hint
+        setStatus("自动滚动步长：\(preset.title)（\(preset.percent)%）")
+        buildStatusMenu()
     }
 
     @objc func changeMode(_ sender: NSMenuItem) {
         guard !capturing && !selecting && !stopping else { return }
         automatic = sender.tag == 0
-        paceControl?.isEnabled = automatic && !capturing && !stopping
         UserDefaults.standard.set(!automatic, forKey: "manualScrolling")
         setStatus(automatic ? "自动滚动：匹配后继续，Esc 结束。" : "手动滚动：请向下滚动，每次保留重叠；停顿不会结束，Esc 保存。")
         buildStatusMenu()
@@ -474,8 +445,10 @@ extension App: NSMenuDelegate {
             action("完成并预览…", #selector(finish), symbol: "checkmark.circle")
             if sessionAutomatic {
                 action("切换为手动滚动", #selector(switchToManualDuringCapture), symbol: "hand.draw")
+            } else {
+                action("恢复自动滚动", #selector(resumeAutoDuringCapture), symbol: "arrow.down.circle")
             }
-            action("放弃截图", #selector(discard), symbol: "trash")
+            action("放弃截图", #selector(discard), symbol: "trash", key: ".", mods: [.command])
         } else if hasCapture {
             action("查看预览…", #selector(showPreview), symbol: "eye", enabled: !stopping)
             action("复制图片", #selector(copyToClipboard), symbol: "doc.on.clipboard", key: "c", mods: [.command], enabled: !stopping)
@@ -483,24 +456,19 @@ extension App: NSMenuDelegate {
             menu.addItem(.separator())
             action("开始新截图", #selector(startNewCaptureWithConfirmation), symbol: "crop", key: "9", mods: [.command, .shift], enabled: !stopping)
             if lastSelectionRect != nil {
-                action("按上次选区再截一次", #selector(repeatLastCapture), symbol: "arrow.clockwise", key: "r", mods: [.command, .shift], enabled: !stopping)
+                action("按上次选区再截一次", #selector(repeatLastCapture), symbol: "arrow.clockwise", key: "8", mods: [.command, .shift], enabled: !stopping)
             }
             action("放弃截图", #selector(discardWithConfirmation), symbol: "trash", enabled: !stopping)
         } else {
             action("框选区域并开始", #selector(selectArea), symbol: "crop", key: "9", mods: [.command, .shift], enabled: !selecting && !stopping)
             if lastSelectionRect != nil {
-                action("按上次选区再截一次", #selector(repeatLastCapture), symbol: "arrow.clockwise", key: "r", mods: [.command, .shift], enabled: !selecting && !stopping)
+                action("按上次选区再截一次", #selector(repeatLastCapture), symbol: "arrow.clockwise", key: "8", mods: [.command, .shift], enabled: !selecting && !stopping)
             }
         }
 
         let editable = !capturing && !selecting && !stopping
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem.sectionHeader(title: "滚动方式"))
-
-        paceContainerView = nil
-        paceControl = nil
-        paceValueLabel = nil
-        paceHintLabel = nil
+        menu.addItem(NSMenuItem.sectionHeader(title: "滚动与节奏"))
 
         let autoItem = NSMenuItem(title: "自动滚动", action: #selector(changeMode(_:)), keyEquivalent: "")
         autoItem.target = self; autoItem.tag = 0; autoItem.isEnabled = editable
@@ -508,111 +476,27 @@ extension App: NSMenuDelegate {
         autoItem.state = automatic ? .on : .off
         menu.addItem(autoItem)
 
-        if automatic {
-            let preset = scrollPacePresets[currentScrollPaceIndex]
-            let wrapper = NSView(frame: NSRect(x: 0, y: 0, width: 274, height: 76))
-            wrapper.autoresizingMask = [.width]
-
-            let card = MenuCardView(frame: .zero)
-            card.translatesAutoresizingMaskIntoConstraints = false
-            wrapper.addSubview(card)
-
-            let titleField = NSTextField(labelWithString: "滚动节奏")
-            titleField.font = .systemFont(ofSize: 11, weight: .medium)
-            titleField.textColor = .secondaryLabelColor
-            titleField.translatesAutoresizingMaskIntoConstraints = false
-            card.addSubview(titleField)
-
-            let valueField = NSTextField(labelWithString: "\(preset.title) · \(preset.percent)%")
-            valueField.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-            valueField.textColor = .labelColor
-            valueField.alignment = .right
-            valueField.translatesAutoresizingMaskIntoConstraints = false
-            card.addSubview(valueField)
-
-            let seg = NSSegmentedControl(labels: scrollPacePresets.map(\.title), trackingMode: .selectOne, target: self, action: #selector(changeScrollPace(_:)))
-            seg.controlSize = .small
-            seg.segmentStyle = .rounded
-            seg.segmentDistribution = .fillEqually
-            seg.selectedSegment = currentScrollPaceIndex
-            seg.isEnabled = editable
-            seg.setAccessibilityLabel("自动滚动节奏档位")
-            seg.translatesAutoresizingMaskIntoConstraints = false
-            card.addSubview(seg)
-
-            let hintField = NSTextField(labelWithString: preset.hint)
-            hintField.font = .systemFont(ofSize: 10.5)
-            hintField.textColor = .secondaryLabelColor
-            hintField.lineBreakMode = .byTruncatingTail
-            hintField.translatesAutoresizingMaskIntoConstraints = false
-            card.addSubview(hintField)
-
-            NSLayoutConstraint.activate([
-                card.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 26),
-                card.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -14),
-                card.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 2),
-                card.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -4),
-
-                titleField.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
-                titleField.topAnchor.constraint(equalTo: card.topAnchor, constant: 6),
-                valueField.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
-                valueField.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
-
-                seg.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 8),
-                seg.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8),
-                seg.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 5),
-
-                hintField.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
-                hintField.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
-                hintField.topAnchor.constraint(equalTo: seg.bottomAnchor, constant: 4),
-            ])
-
-            paceContainerView = wrapper
-            paceControl = seg
-            paceValueLabel = valueField
-            paceHintLabel = hintField
-
-            let paceItem = NSMenuItem()
-            paceItem.view = wrapper
-            menu.addItem(paceItem)
-        }
-
-        let manualItem = NSMenuItem(title: "手动滚动", action: #selector(changeMode(_:)), keyEquivalent: "")
+        let manualItem = NSMenuItem(title: "手动滚动（适合飞书/Notion 特殊容器）", action: #selector(changeMode(_:)), keyEquivalent: "")
         manualItem.target = self; manualItem.tag = 1; manualItem.isEnabled = editable
         manualItem.image = symbolImage("hand.draw")
         manualItem.state = !automatic ? .on : .off
         menu.addItem(manualItem)
 
-        if !automatic {
-            let wrapper = NSView(frame: NSRect(x: 0, y: 0, width: 274, height: 48))
-            wrapper.autoresizingMask = [.width]
-
-            let card = MenuCardView(frame: .zero)
-            card.translatesAutoresizingMaskIntoConstraints = false
-            wrapper.addSubview(card)
-
-            let hintField = NSTextField(wrappingLabelWithString: "框选后用滚轮或触控板慢慢下滑，适合飞书、Notion 等特殊容器。")
-            hintField.font = .systemFont(ofSize: 10.5)
-            hintField.textColor = .secondaryLabelColor
-            hintField.translatesAutoresizingMaskIntoConstraints = false
-            card.addSubview(hintField)
-
-            NSLayoutConstraint.activate([
-                card.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 26),
-                card.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -14),
-                card.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 2),
-                card.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -4),
-                hintField.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
-                hintField.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
-                hintField.topAnchor.constraint(equalTo: card.topAnchor, constant: 6),
-                hintField.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -6),
-            ])
-
-            paceContainerView = wrapper
-            let manualHintItem = NSMenuItem()
-            manualHintItem.view = wrapper
-            menu.addItem(manualHintItem)
+        let activePreset = scrollPacePresets[currentScrollPaceIndex]
+        let paceSubItem = NSMenuItem(title: "自动滚动步长 · \(activePreset.title) (\(activePreset.percent)%)", action: nil, keyEquivalent: "")
+        paceSubItem.image = symbolImage("gauge.with.dots.needle.50percent")
+        paceSubItem.isEnabled = editable && automatic
+        let paceMenu = NSMenu(); paceMenu.autoenablesItems = false
+        for (idx, preset) in scrollPacePresets.enumerated() {
+            let entry = NSMenuItem(title: "\(preset.title) · \(preset.hint)", action: #selector(selectScrollPaceMenuItem(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.tag = idx
+            entry.isEnabled = editable && automatic
+            entry.state = (idx == currentScrollPaceIndex) ? .on : .off
+            paceMenu.addItem(entry)
         }
+        paceSubItem.submenu = paceMenu
+        menu.addItem(paceSubItem)
 
         menu.addItem(.separator())
 
