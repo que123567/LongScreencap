@@ -2395,3 +2395,349 @@ do {
     assert(!shouldMarkSaved(saveToken: 7, currentToken: 8), "Stale background save callback must not pollute new capture")
     print("PASS: segmentedExportURLs/existingFileConflicts and shouldMarkSaved verified")
 }
+
+// MARK: - 回归测试：自动回退归位/回滚零净推进熔断（防止全屏失配无限“下滑→回退”死循环）
+do {
+    // 1) 复现日志场景：起点下滚失配 → 3 次回退退回原点命中 unchanged → 允许缩步长再试 1 轮 → 仍归位则立即熔断
+    var p = AutoScrollPacer(scrollFraction: 0.50)
+    p.recordHeightProgress(2000)
+    let firstSent = p.nextStepFraction() // 0.45
+    p.lastSentFraction = firstSent
+    assert(p.nextBacktrackStep() != nil)
+    assert(p.nextBacktrackStep() != nil)
+    assert(p.nextBacktrackStep() != nil)
+    // 第 1 轮回退归位（未突破高水位 2000）
+    assert(!p.recordRecoveryStall(currentHeight: 2000),
+           "First zero-progress recovery cycle should allow one reduced-step retry")
+    assert(p.stalledRecoveryCycles == 1 && p.recovery.attempts == 0)
+    assert(p.recovery.fraction < firstSent && p.recovery.fraction >= 0.25,
+           "Step fraction must shrink below actual sent step \(firstSent), got \(p.recovery.fraction)")
+    // 第 2 轮缩小步长下滚后依然失配并回退归位 → 必须熔断
+    p.lastSentFraction = p.nextStepFraction()
+    assert(p.nextBacktrackStep() != nil)
+    assert(p.nextBacktrackStep() != nil)
+    assert(p.nextBacktrackStep() != nil)
+    assert(p.recordRecoveryStall(currentHeight: 2000),
+           "Second zero-progress recovery cycle at same high-water mark must abort auto scroll")
+    assert(p.stalledRecoveryCycles == AutoScrollPacer.maxStalledRecoveryCycles)
+
+    // 2) 合法高增益过冲自救：第 1 轮回退归位后缩步长成功突破高水位，停滞计数清零，可正常继续
+    var pRecover = AutoScrollPacer(scrollFraction: 0.50)
+    pRecover.recordHeightProgress(2000)
+    pRecover.lastSentFraction = 0.45
+    assert(pRecover.nextBacktrackStep() != nil)
+    assert(!pRecover.recordRecoveryStall(currentHeight: 2000))
+    assert(pRecover.stalledRecoveryCycles == 1)
+    pRecover.recordHeightProgress(3200)
+    assert(pRecover.stalledRecoveryCycles == 0 && pRecover.highWaterMarkHeight == 3200)
+
+    // 3) 中途障碍区来回横跳：在 H=10000 失配回退到 9800（stalled=1），补回 10000 不清零计数，再次回退到 9800 立刻熔断
+    var pMid = AutoScrollPacer(scrollFraction: 0.50)
+    pMid.recordHeightProgress(10000)
+    pMid.lastSentFraction = 0.50
+    assert(pMid.nextBacktrackStep() != nil)
+    assert(!pMid.recordRecoveryStall(currentHeight: 9800))
+    assert(pMid.stalledRecoveryCycles == 1)
+    // 重新前进补回原高水位 10000（未突破 >10000），停滞计数必须保留
+    pMid.recordHeightProgress(10000)
+    assert(pMid.stalledRecoveryCycles == 1)
+    assert(pMid.nextBacktrackStep() != nil)
+    assert(pMid.recordRecoveryStall(currentHeight: 9800),
+           "Repeated rewind oscillation below same high-water mark must abort auto scroll")
+    print("PASS: AutoScrollPacer high-water stall circuit breaker prevents infinite scroll-backtrack loops")
+}
+
+// MARK: - 回归测试：默认全屏多栏静态侧边栏隔离匹配、浮层防误报与无关帧拒绝
+do {
+    func makeMultiPaneImage(
+        width: Int = 960,
+        height: Int = 600,
+        scrollOffset: Int,
+        leftSidebarFraction: Double,
+        rightSidebarFraction: Double,
+        paneTopBar: Int = 0,
+        paneBottomBar: Int = 0,
+        bodySeed: Int = 0
+    ) -> CGImage {
+        let bytesPerRow = width * 4
+        var buf = [UInt8](repeating: 250, count: bytesPerRow * height)
+        let leftEnd = Int((Double(width) * leftSidebarFraction).rounded())
+        let rightStart = width - Int((Double(width) * rightSidebarFraction).rounded())
+
+        func paintRect(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, _ r: UInt8, _ g: UInt8, _ b: UInt8) {
+            let cx0 = max(0, x0), cx1 = min(width, x1)
+            let cy0 = max(0, y0), cy1 = min(height, y1)
+            guard cx0 < cx1, cy0 < cy1 else { return }
+            for y in cy0..<cy1 {
+                let rowOff = y * bytesPerRow
+                for x in cx0..<cx1 {
+                    let p = rowOff + x * 4
+                    buf[p] = r; buf[p + 1] = g; buf[p + 2] = b; buf[p + 3] = 255
+                }
+            }
+        }
+
+        // 1) 左侧静态侧边栏（带密集菜单项文字条和图标，模拟 IDE 文件树 / 聊天列表）
+        if leftEnd > 0 {
+            paintRect(0, 0, leftEnd, height, 236, 238, 242)
+            paintRect(leftEnd - 2, 0, leftEnd, height, 200, 204, 212)
+            var y = 14
+            var item = 0
+            while y + 12 < height {
+                let barW = max(24, min(leftEnd - 30, 40 + ((item * 37 + 19) % max(20, leftEnd - 60))))
+                paintRect(16, y, 16 + barW, y + 7, 45, 52, 66)
+                paintRect(16, y + 10, 16 + barW * 2 / 3, y + 13, 130, 136, 150)
+                y += 28
+                item += 1
+            }
+        }
+
+        // 2) 右侧静态辅助栏（带不同节奏的固定卡片/属性项）
+        if rightStart < width {
+            paintRect(rightStart, 0, width, height, 240, 242, 246)
+            paintRect(rightStart, 0, rightStart + 2, height, 200, 204, 212)
+            var y = 18
+            var item = 0
+            while y + 16 < height {
+                let rw = width - rightStart
+                let barW = max(20, min(rw - 28, 35 + ((item * 53 + 11) % max(20, rw - 52))))
+                paintRect(rightStart + 14, y, rightStart + 14 + barW, y + 8, 50, 58, 74)
+                paintRect(rightStart + 14, y + 12, rightStart + 14 + barW / 2, y + 15, 118, 126, 142)
+                y += 34
+                item += 1
+            }
+        }
+
+        // 3) 中间/主滚动正文栏（每行高度与横坐标非周期唯一，可精确验证位移与逐像素拼接）
+        let paneW = max(1, rightStart - leftEnd)
+        paintRect(leftEnd, 0, rightStart, height, 255, 255, 255)
+        for y in 0..<height {
+            let docY = y + scrollOffset
+            let lineIdx = docY / 24
+            let inLine = docY % 24
+            if inLine >= 4 && inLine < 14 {
+                let h1 = (lineIdx &* 1103515245 &+ 12345 &+ bodySeed &* 7919) & 0x7fff_ffff
+                let h2 = (lineIdx &* 2246822519 &+ 3266489917 &+ bodySeed &* 104729) & 0x7fff_ffff
+                let segCount = 2 + (h1 % 3)
+                for s in 0..<segCount {
+                    let sHash = (h1 ^ (h2 &* (s + 1))) & 0x7fff_ffff
+                    let segStart = leftEnd + 16 + (s * (paneW - 32) / segCount) + (sHash % 14)
+                    let segLen = max(16, min((paneW - 40) / segCount - 10, 22 + ((sHash >> 5) % max(18, paneW / 4))))
+                    let shade = UInt8(30 + ((sHash >> 11) % 85))
+                    let accent = UInt8(35 + ((sHash >> 17) % 110))
+                    paintRect(segStart, y, min(rightStart - 12, segStart + segLen), y + 1, shade, accent, UInt8(255 - Int(shade) / 2))
+                }
+            }
+        }
+
+        // 4) 滚动主栏内部的真实顶/底固定栏（可选）
+        if paneTopBar > 0 {
+            paintRect(leftEnd, 0, rightStart, paneTopBar, 246, 247, 250)
+            paintRect(leftEnd + 20, paneTopBar / 2 - 5, min(rightStart - 20, leftEnd + 160), paneTopBar / 2 + 5, 32, 36, 44)
+            paintRect(leftEnd, paneTopBar - 2, rightStart, paneTopBar, 210, 214, 222)
+        }
+        if paneBottomBar > 0 {
+            let by = height - paneBottomBar
+            paintRect(leftEnd, by, rightStart, height, 246, 247, 250)
+            paintRect(leftEnd, by, rightStart, by + 2, 210, 214, 222)
+            paintRect(leftEnd + 24, by + 16, rightStart - 24, height - 14, 255, 255, 255)
+            paintRect(leftEnd + 36, by + paneBottomBar / 2 - 4, min(rightStart - 36, leftEnd + 180), by + paneBottomBar / 2 + 4, 90, 96, 110)
+        }
+
+        let provider = CGDataProvider(data: Data(buf) as CFData)!
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )!
+    }
+
+    // 1) 双栏窗口：左 32% 静止侧栏 + 右 68% 滚动正文（正向多步 + 反向回退 + 零虚报浮层）
+    let dual0 = makeMultiPaneImage(scrollOffset: 0, leftSidebarFraction: 0.32, rightSidebarFraction: 0)
+    let dual1 = makeMultiPaneImage(scrollOffset: 260, leftSidebarFraction: 0.32, rightSidebarFraction: 0)
+    let dualSmall = makeMultiPaneImage(scrollOffset: 48, leftSidebarFraction: 0.32, rightSidebarFraction: 0)
+    let d0Data = pixels(dual0), d1Data = pixels(dual1), dSmallData = pixels(dualSmall)
+    let pDualFwd = displacementPairDetailed(d0Data, d1Data, height: 600, wantReverse: true)
+    assert(pDualFwd.forward == 260 && pDualFwd.reverse == nil,
+           "Dual-pane forward 260px must match cleanly, got \(pDualFwd)")
+    let pDualSmall = displacementPairDetailed(d0Data, dSmallData, height: 600, wantReverse: true)
+    assert(pDualSmall.forward == 48 && pDualSmall.reverse == nil,
+           "Dual-pane small 48px forward must match cleanly, got \(pDualSmall)")
+    let pDualRev = displacementPairDetailed(d1Data, d0Data, height: 600, wantReverse: true)
+    assert(pDualRev.forward == nil && pDualRev.reverse == 260,
+           "Dual-pane reverse 260px must match cleanly, got \(pDualRev)")
+    let dualCols = pDualFwd.activeColumns ?? defaultSampleColumns
+    assert(detectTopOverlay(d0Data, d1Data, height: 600, shift: 260, cols: dualCols) == 0,
+           "Static left sidebar must not inflate top overlay")
+    assert(detectBottomOverlay(d0Data, d1Data, height: 600, shift: 260, cols: dualCols) == 0,
+           "Static left sidebar must not inflate bottom overlay")
+
+    // 2) 三栏全屏 IDE：左 24% 目录 + 中 44% 滚动正文 + 右 32% 辅助栏（56% 面积静止！）连续拼接 + 触底
+    var triSession = StitchSession()
+    let triOffsets = [0, 220, 440, 660, 800, 800]
+    for (idx, off) in triOffsets.enumerated() {
+        let img = makeMultiPaneImage(scrollOffset: off, leftSidebarFraction: 0.24, rightSidebarFraction: 0.32)
+        let data = pixels(img)
+        if idx == 0 {
+            triSession.start(with: img, data: data)
+            continue
+        }
+        let analysis = StitchSession.analyze(
+            reference: triSession.previousData!, data: data, height: 600, wantReverse: true,
+            topInset: triSession.topInset, bottomInset: triSession.bottomInset,
+            anchorSnapshot: triSession.anchors.snapshot(), currentOffset: triSession.currentOffset,
+            allowAnchorRecovery: false
+        )
+        let out = triSession.apply(analysis, image: img, data: data, allowRollback: true)
+        let expectedShift = off - triOffsets[idx - 1]
+        if expectedShift > 0 {
+            guard case .appended(let d, let topOv, let botOv) = out else {
+                fatalError("Tri-pane step \(idx) expected append(\(expectedShift)), got \(out)")
+            }
+            assert(d == expectedShift, "Tri-pane step \(idx) expected shift \(expectedShift), got \(d)")
+            assert(topOv == 0 && botOv == 0, "Tri-pane static sidebars must not trigger false top/bottom overlays (\(topOv), \(botOv))")
+        } else {
+            assert(out == .refreshedTail, "Tri-pane stationary bottom must resolve as refreshedTail, got \(out)")
+        }
+    }
+    assert(triSession.totalHeight == 600 + 800, "Tri-pane stitched height must equal 1400, got \(triSession.totalHeight)")
+
+    // 3) 三栏全屏 + 中间滚动栏内部真实顶/底固定栏：仍准确匹配位移并仅检出中间栏内真实固定栏
+    let triChrome0 = makeMultiPaneImage(scrollOffset: 0, leftSidebarFraction: 0.24, rightSidebarFraction: 0.26, paneTopBar: 44, paneBottomBar: 72)
+    let triChrome1 = makeMultiPaneImage(scrollOffset: 200, leftSidebarFraction: 0.24, rightSidebarFraction: 0.26, paneTopBar: 44, paneBottomBar: 72)
+    let tc0 = pixels(triChrome0), tc1 = pixels(triChrome1)
+    let tcAnalysis = StitchSession.analyze(
+        reference: tc0, data: tc1, height: 600, wantReverse: true,
+        topInset: 0, bottomInset: 0, anchorSnapshot: [], currentOffset: 0, allowAnchorRecovery: false
+    )
+    assert(tcAnalysis.peeledShift == 200, "Tri-pane with inner top/bottom chrome must match shift=200, got \(tcAnalysis)")
+    assert(tcAnalysis.detectedTopOverlay >= 32 && tcAnalysis.detectedTopOverlay <= 65,
+           "Inner top bar (~44px) must be detected accurately without sidebar inflation (240px), got \(tcAnalysis.detectedTopOverlay)")
+    assert(tcAnalysis.detectedBottomOverlay >= 60 && tcAnalysis.detectedBottomOverlay <= 96,
+           "Inner bottom bar (~72px) must be detected accurately without sidebar inflation (440px), got \(tcAnalysis.detectedBottomOverlay)")
+
+    // 4) 左滚动正文 + 右 36% 静态侧栏（GitHub/文档目录布局）
+    let rightBar0 = makeMultiPaneImage(scrollOffset: 0, leftSidebarFraction: 0, rightSidebarFraction: 0.36)
+    let rightBar1 = makeMultiPaneImage(scrollOffset: 240, leftSidebarFraction: 0, rightSidebarFraction: 0.36)
+    let pRightBar = displacementPairDetailed(pixels(rightBar0), pixels(rightBar1), height: 600, wantReverse: true)
+    assert(pRightBar.forward == 240 && pRightBar.reverse == nil,
+           "Right-sidebar layout forward 240px must match cleanly, got \(pRightBar)")
+
+    // 5) 极端三栏：左 34% + 中 32% 滚动 + 右 34%（整整 68% 面积静止）+ 中途回退与锚点恢复
+    var extremeSession = StitchSession()
+    let exOffsets = [0, 210, 420, 630, 840]
+    for (idx, off) in exOffsets.enumerated() {
+        let img = makeMultiPaneImage(scrollOffset: off, leftSidebarFraction: 0.34, rightSidebarFraction: 0.34)
+        let data = pixels(img)
+        if idx == 0 {
+            extremeSession.start(with: img, data: data)
+            continue
+        }
+        let a = StitchSession.analyze(
+            reference: extremeSession.previousData!, data: data, height: 600, wantReverse: true,
+            topInset: extremeSession.topInset, bottomInset: extremeSession.bottomInset,
+            anchorSnapshot: extremeSession.anchors.snapshot(), currentOffset: extremeSession.currentOffset,
+            allowAnchorRecovery: false
+        )
+        let out = extremeSession.apply(a, image: img, data: data, allowRollback: true)
+        guard case .appended(let d, _, _) = out, d == 210 else {
+            fatalError("Extreme 68%-static tri-pane step \(idx) expected append(210), got \(out)")
+        }
+    }
+    // 跨屏锚点恢复（上一帧破坏，回退到 offset=300，距离当前 840 为 540px）
+    let exBackImg = makeMultiPaneImage(scrollOffset: 300, leftSidebarFraction: 0.34, rightSidebarFraction: 0.34)
+    let exBackData = pixels(exBackImg)
+    let brokenRef = [UInt8](repeating: 120, count: 600 * sampleWidth * 4)
+    let exRecover = StitchSession.analyze(
+        reference: brokenRef, data: exBackData, height: 600, wantReverse: true,
+        topInset: extremeSession.topInset, bottomInset: extremeSession.bottomInset,
+        anchorSnapshot: extremeSession.anchors.snapshot(), currentOffset: extremeSession.currentOffset,
+        allowAnchorRecovery: true
+    )
+    assert(exRecover.recoveredViaAnchor && exRecover.rollbackDistance == 540,
+           "Multi-pane anchor recovery must resolve rollback=540 across static sidebars, got \(exRecover)")
+
+    // 6) 安全防线：左静态侧栏 + 右栏换成完全无关内容，绝不可误匹配
+    let unrelatedRight = makeMultiPaneImage(scrollOffset: 0, leftSidebarFraction: 0.35, rightSidebarFraction: 0, bodySeed: 999)
+    let baseRight = makeMultiPaneImage(scrollOffset: 0, leftSidebarFraction: 0.35, rightSidebarFraction: 0, bodySeed: 1)
+    let badDual = displacementPairDetailed(pixels(baseRight), pixels(unrelatedRight), height: 600, wantReverse: true)
+    assert(badDual.forward == nil && badDual.reverse == nil,
+           "Unrelated pane content next to static sidebar must remain noMatch, got \(badDual)")
+
+    // 7) 安全防线：仅 14% 极窄区域滚动（< 18 列门槛），不误判为整页有效滚动
+    let narrow0 = makeMultiPaneImage(scrollOffset: 0, leftSidebarFraction: 0.43, rightSidebarFraction: 0.43)
+    let narrow1 = makeMultiPaneImage(scrollOffset: 160, leftSidebarFraction: 0.43, rightSidebarFraction: 0.43)
+    let badNarrow = displacementPairDetailed(pixels(narrow0), pixels(narrow1), height: 600, wantReverse: true)
+    assert(badNarrow.forward == nil && badNarrow.reverse == nil,
+           "Too-narrow 14% moving strip must not trigger multi-pane fallback, got \(badNarrow)")
+
+    // 8) 端到端自动主循环熔断模拟：页面每次下滚都无法匹配，连退 3 次回到原点命中 refreshedTail，
+    // 验证在 <= 2 轮内自动转手动，彻底杜绝无限卡死。
+    var loopSession = StitchSession()
+    let startImg = makeMultiPaneImage(scrollOffset: 0, leftSidebarFraction: 0.35, rightSidebarFraction: 0, bodySeed: 1)
+    let startData = pixels(startImg)
+    loopSession.start(with: startImg, data: startData)
+    var loopPacer = AutoScrollPacer(scrollFraction: 0.50)
+    loopPacer.recordHeightProgress(loopSession.totalHeight)
+    var loopAutomatic = true
+    var loopFailures = 0
+    var scrollPos = 0.0
+    var iterations = 0
+    var downDispatches = 0
+    while loopAutomatic && iterations < 40 {
+        iterations += 1
+        // 首步或非恢复完成态后发下滚
+        if downDispatches == 0 {
+            let step = loopPacer.nextStepFraction()
+            loopPacer.lastSentFraction = step
+            scrollPos += step
+            downDispatches += 1
+        }
+        let wasRecovering = loopPacer.recovery.attempts > 0
+        // 模拟不可追踪页：只要离开原点（scrollPos > 0.01）就呈现无关画面触发 noMatch，退回原点（<= 0.01）呈现首帧触发 refreshedTail
+        let curImg = scrollPos <= 0.01
+            ? startImg
+            : makeMultiPaneImage(scrollOffset: 0, leftSidebarFraction: 0.35, rightSidebarFraction: 0, bodySeed: 500 + iterations)
+        let curData = pixels(curImg)
+        let analysis = StitchSession.analyze(
+            reference: loopSession.previousData!, data: curData, height: 600, wantReverse: true,
+            topInset: loopSession.topInset, bottomInset: loopSession.bottomInset,
+            anchorSnapshot: loopSession.anchors.snapshot(), currentOffset: loopSession.currentOffset,
+            allowAnchorRecovery: wasRecovering
+        )
+        let out = loopSession.apply(analysis, image: curImg, data: curData, allowRollback: true)
+        switch out {
+        case .noMatch, .periodicConflict:
+            loopFailures += 1
+            if loopFailures >= 2 {
+                if let back = loopPacer.nextBacktrackStep() {
+                    loopPacer.slowDownForRecovery(capMaxTier: loopPacer.recovery.attempts == 1)
+                    scrollPos = max(0, scrollPos - back)
+                    loopFailures = 0
+                } else {
+                    loopAutomatic = false
+                }
+            }
+        case .refreshedTail:
+            if wasRecovering {
+                if loopPacer.recordRecoveryStall(currentHeight: loopSession.totalHeight) {
+                    loopAutomatic = false
+                    break
+                }
+            }
+            loopFailures = 0
+            let step = loopPacer.nextStepFraction()
+            loopPacer.lastSentFraction = step
+            scrollPos += step
+            downDispatches += 1
+        default:
+            fatalError("Unexpected outcome \(out) in unmatchable loop simulation")
+        }
+    }
+    assert(!loopAutomatic, "Unmatchable page must abort auto scroll instead of looping forever")
+    assert(downDispatches == 2 && loopPacer.stalledRecoveryCycles == 2,
+           "Expected exactly 2 stalled cycles before circuit break, got dispatches=\(downDispatches) stalled=\(loopPacer.stalledRecoveryCycles)")
+
+    print("PASS: multi-pane static sidebar isolation (dual/tri/right/68%-static/anchor) & end-to-end stall circuit break verified")
+}

@@ -4,6 +4,7 @@ import Accelerate
 // 独立的图像运算与坐标转换，不依赖采集会话或界面，供回归测试直接调用。
 // 只缩小横向采样，保留纵向像素精度，使匹配位移可直接用于裁剪。
 let sampleWidth = 96
+let defaultSampleColumns = 4..<(sampleWidth - 4)
 
 func pixels(_ image: CGImage) -> [UInt8] {
     let height = image.height
@@ -69,19 +70,20 @@ func pixels(_ image: CGImage) -> [UInt8] {
 }
 
 @inline(__always)
-private func rowErrorPtr(_ a: UnsafePointer<UInt8>, _ ay: Int, _ b: UnsafePointer<UInt8>, _ by: Int) -> Double {
+private func rowErrorPtr(_ a: UnsafePointer<UInt8>, _ ay: Int, _ b: UnsafePointer<UInt8>, _ by: Int, cols: Range<Int> = defaultSampleColumns) -> Double {
     let aRow = a + ay * sampleWidth * 4
     let bRow = b + by * sampleWidth * 4
     var sum = 0
-    var x = 4
-    while x < sampleWidth - 4 {
+    var x = cols.lowerBound
+    let end = cols.upperBound
+    while x < end {
         let p = x * 4
         sum += abs(Int(aRow[p]) - Int(bRow[p]))
         sum += abs(Int(aRow[p + 1]) - Int(bRow[p + 1]))
         sum += abs(Int(aRow[p + 2]) - Int(bRow[p + 2]))
         x += 1
     }
-    return Double(sum) / Double((sampleWidth - 8) * 3)
+    return Double(sum) / Double(max(1, end - cols.lowerBound) * 3)
 }
 
 func rowError(_ a: [UInt8], _ ay: Int, _ b: [UInt8], _ by: Int) -> Double {
@@ -93,12 +95,13 @@ func rowError(_ a: [UInt8], _ ay: Int, _ b: [UInt8], _ by: Int) -> Double {
 }
 
 @inline(__always)
-private func rowDetailPtr(_ data: UnsafePointer<UInt8>, _ y: Int) -> Int {
+private func rowDetailPtr(_ data: UnsafePointer<UInt8>, _ y: Int, cols: Range<Int> = defaultSampleColumns) -> Int {
     let row = data + y * sampleWidth * 4
     var low = 255
     var high = 0
-    var x = 4
-    while x < sampleWidth - 4 {
+    var x = cols.lowerBound
+    let end = cols.upperBound
+    while x < end {
         let v = Int(row[x * 4])
         if v < low { low = v }
         if v > high { high = v }
@@ -248,10 +251,11 @@ private func selectPeakCandidates(corr: [Float], energyA: [Float], energyB: [Flo
 /// 2 分区 1D 归一化互相关（基于 vDSP 实数 FFT），O(H log H) 单次 FFT 同时产出正向与反向候选峰。
 /// 正向滞后 +d 位于 IFFT 输出的 [d]，反向滞后 -r 位于循环卷积后半段 [N - r]，反向候选零额外 FFT 开销。
 /// 传入已知的 `topInset` / `bottomInset` 时，仅在纯正文行区间计算相关性，避免顶/底固定栏污染峰值。
-private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, maxShift: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0, inspect: (([Float], [Float], [Float]) -> Void)? = nil) -> (forward: [Int], reverse: [Int]) {
+private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, maxShift: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0, cols: Range<Int> = defaultSampleColumns, inspect: (([Float], [Float], [Float]) -> Void)? = nil) -> (forward: [Int], reverse: [Int]) {
     let bodyH = height - topInset - bottomInset
     let effMaxShift = min(maxShift, bodyH - max(24, bodyH / 20))
-    guard bodyH > 32, effMaxShift >= 1 else { return ([], []) }
+    let totalCols = cols.count
+    guard bodyH > 32, effMaxShift >= 1, totalCols >= 8 else { return ([], []) }
 
     var n = 1
     var log2n: vDSP_Length = 0
@@ -264,12 +268,17 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
 
     let halfN = n / 2
     let bands = 2
-    let bandCols = (sampleWidth - 8) / bands // 44
-    let invBand = Float(1.0 / Double((bandCols / 2) * 3))
+    let bandCols = totalCols / bands // 全宽时为 44
+    let strideX = bandCols >= 24 ? 2 : 1
+    let samplesPerBand = (bandCols + strideX - 1) / strideX
+    let invBand = Float(1.0 / Double(max(1, samplesPerBand) * 3))
     ws.ensureCapacity(height: bodyH, bands: bands, maxShift: effMaxShift)
 
     var meanA0: Float = 0, meanA1: Float = 0
     var meanB0: Float = 0, meanB1: Float = 0
+    let colStart = cols.lowerBound
+    let mid = colStart + bandCols
+    let end = mid + bandCols
 
     ws.sigA.withUnsafeMutableBufferPointer { sigABuf in
         ws.sigB.withUnsafeMutableBufferPointer { sigBBuf in
@@ -282,13 +291,12 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
                 let bRow = new + srcRow
 
                 var sA0 = 0, sB0 = 0
-                var x = 4
-                let mid = 4 + bandCols
+                var x = colStart
                 while x < mid {
                     let p = x * 4
                     sA0 += Int(aRow[p]) + Int(aRow[p + 1]) + Int(aRow[p + 2])
                     sB0 += Int(bRow[p]) + Int(bRow[p + 1]) + Int(bRow[p + 2])
-                    x += 2
+                    x += strideX
                 }
                 let vA0 = Float(sA0) * invBand
                 let vB0 = Float(sB0) * invBand
@@ -298,12 +306,12 @@ private func fftShortlistPair(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
                 meanB0 += vB0
 
                 var sA1 = 0, sB1 = 0
-                let end = mid + bandCols
+                x = mid
                 while x < end {
                     let p = x * 4
                     sA1 += Int(aRow[p]) + Int(aRow[p + 1]) + Int(aRow[p + 2])
                     sB1 += Int(bRow[p]) + Int(bRow[p + 1]) + Int(bRow[p + 2])
-                    x += 2
+                    x += strideX
                 }
                 let vA1 = Float(sA1) * invBand
                 let vB1 = Float(sB1) * invBand
@@ -479,7 +487,7 @@ private func clampedBodyInsets(height: Int, topInset: Int, bottomInset: Int) -> 
 /// 计算纯正文区（避开已知顶/底固定栏）的静止误差：
 /// - `raw`: 整段正文均值，用于快速零变化判定与相对误差比较；
 /// - `trimmed`: 90% 截尾均值，用于无匹配位移时容忍悬浮 `↓` 按钮淡出、光标/滚动条微动效等局部变化。
-private func stationaryErrors(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, topInset: Int, bottomInset: Int) -> (raw: Double, trimmed: Double) {
+private func stationaryErrors(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, topInset: Int, bottomInset: Int, cols: Range<Int> = defaultSampleColumns) -> (raw: Double, trimmed: Double) {
     let startY = max(4, topInset)
     let endY = height - max(4, bottomInset)
     guard endY > startY else { return (0, 0) }
@@ -490,7 +498,7 @@ private func stationaryErrors(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt
     var rawSum = 0.0
     var r = startY
     while r < endY {
-        let e = rowErrorPtr(o, r, n, r)
+        let e = rowErrorPtr(o, r, n, r, cols: cols)
         errs.append(e)
         rawSum += e
         r += step
@@ -514,7 +522,7 @@ private struct MatchCandidateResult {
 /// 用给定候选列表在两帧之间做精确截尾匹配与歧义守卫，返回命中的位移、得分与正文重叠高度。
 /// 传入已知的 `topInset` / `bottomInset` 时，仅采样避开固定栏的纯正文重叠区，避免固定栏拉爆均值。
 /// 按需惰性计算行细节标记（仅计算实际采样行），避免扫描整帧所有行。
-private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, stationary: Double, candidates: [Int], topInset: Int = 0, bottomInset: Int = 0) -> MatchCandidateResult? {
+private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>, height: Int, stationary: Double, candidates: [Int], topInset: Int = 0, bottomInset: Int = 0, cols: Range<Int> = defaultSampleColumns) -> MatchCandidateResult? {
     guard !candidates.isEmpty else { return nil }
     // -1: 未计算, 0: 无细节, 1: 有细节
     var detailCache = [Int8](repeating: -1, count: height)
@@ -532,7 +540,7 @@ private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePo
         var prev = rows[range.lowerBound]
         for i in (range.lowerBound + 1)..<range.upperBound {
             let cur = rows[i]
-            if rowErrorPtr(n, prev, n, cur) > 2.0 {
+            if rowErrorPtr(n, prev, n, cur, cols: cols) > 2.0 {
                 varyingPairs += 1
             }
             prev = cur
@@ -551,11 +559,11 @@ private func evaluateCandidatesDetailed(_ o: UnsafePointer<UInt8>, _ n: UnsafePo
         while row < limit {
             var flag = detailCache[row]
             if flag < 0 {
-                flag = rowDetailPtr(n, row) > 12 ? 1 : 0
+                flag = rowDetailPtr(n, row, cols: cols) > 12 ? 1 : 0
                 detailCache[row] = flag
             }
             if flag == 1 {
-                errors.append(rowErrorPtr(o, row + d, n, row))
+                errors.append(rowErrorPtr(o, row + d, n, row, cols: cols))
                 sampledRows.append(row)
             }
             row += rowStep
@@ -634,8 +642,8 @@ private func verticalEdge(_ row: UnsafePointer<UInt8>, _ x: Int) -> Int {
 // 同时在两帧中找只出现一次的文字边缘。以相隔 2 行的亮度变化作为特征，
 // 纯色背景、竖线和整段重复的表格边框不能投票。正负位移在同一张表中竞争。
 private func distinctRowShift(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>,
-                              rows: Range<Int>, maxShift: Int) -> Int? {
-    guard rows.count >= 32 else { return nil }
+                              rows: Range<Int>, maxShift: Int, cols: Range<Int> = defaultSampleColumns) -> Int? {
+    guard rows.count >= 32, cols.count >= 8 else { return nil }
     func index(_ data: UnsafePointer<UInt8>) -> [UInt64: Int] {
         var positions = [UInt64: Int]()
         positions.reserveCapacity(rows.count)
@@ -643,7 +651,7 @@ private func distinctRowShift(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
         for y in rows.lowerBound..<(rows.upperBound - 2) {
             let a = data + y * sampleWidth * 4
             var key: UInt64 = 0
-            for x in 4..<(sampleWidth - 4) {
+            for x in cols.lowerBound..<cols.upperBound {
                 let delta = verticalEdge(a, x)
                 if abs(delta) >= 16 {
                     key = key &* 257 &+ UInt64(delta > 0 ? x : x + sampleWidth)
@@ -672,16 +680,18 @@ private func distinctRowShift(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
 // 按候选位移对齐后，对整个重叠区的纵向边缘复核。两帧任一侧的边缘都计入分母，
 // 防止一侧几乎全白时，少量巧合行在截尾评分中得到零误差。
 private func edgesAgree(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>,
-                        rows: Range<Int>, shift: Int) -> Bool {
+                        rows: Range<Int>, shift: Int, cols: Range<Int> = defaultSampleColumns) -> Bool {
     // 尚未识别的固定栏可能比正文更密。仅排除从两端连续静止、含纹理的条带，
     // 其内部的空行一起排除。不能跳过正文里零散的相同空行。
     let stride = sampleWidth * 4
+    let cmpOffset = cols.lowerBound * 4
+    let cmpBytes = cols.count * 4
     func fixedBand(from y: Int, step: Int) -> Int {
         var length = 0, textured = false
         while length < rows.count / 4 {
             let row = y + step * length
-            if memcmp(old + row * stride, new + row * stride, stride) != 0 { break }
-            if !textured && rowDetailPtr(old, row) > 12 { textured = true }
+            if memcmp(old + row * stride + cmpOffset, new + row * stride + cmpOffset, cmpBytes) != 0 { break }
+            if !textured && rowDetailPtr(old, row, cols: cols) > 12 { textured = true }
             length += 1
         }
         return textured ? length : 0
@@ -701,7 +711,7 @@ private func edgesAgree(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>
         let b = new + y * stride
         var rowEdges = 0
         var rowMatches = 0
-        for x in 4..<(sampleWidth - 4) {
+        for x in cols.lowerBound..<cols.upperBound {
             let u = verticalEdge(a, x)
             let v = verticalEdge(b, x)
             let contrast = max(abs(u), abs(v))
@@ -746,6 +756,189 @@ private func edgesAgree(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>
     return keptEdges >= 24 && keptMatches * 5 >= keptEdges * 4
 }
 
+/// 当默认全屏或宽选区包含大面积静止侧边栏（如多栏 IDE、聊天/文档目录栏）导致全宽匹配失败时，
+/// 剔除连续的有纹理静止侧栏屏障，定位集中承载垂直滚动的主活跃列区间。
+private func detectActiveScrollColumns(
+    _ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>,
+    height: Int, topInset: Int, bottomInset: Int
+) -> Range<Int>? {
+    let startY = max(4, topInset)
+    let endY = height - max(4, bottomInset)
+    guard endY - startY >= 32 else { return nil }
+    let rowStride = sampleWidth * 4
+    let step = max(1, (endY - startY) / 80)
+
+    var diffAcc = [Int](repeating: 0, count: sampleWidth)
+    var vertAcc = [Int](repeating: 0, count: sampleWidth)
+    var sampleCount = 0
+    var prevRow = -1
+    var y = startY
+    while y < endY {
+        let oRow = o + y * rowStride
+        let nRow = n + y * rowStride
+        let pRow = prevRow >= 0 ? (o + prevRow * rowStride) : nil
+        for x in defaultSampleColumns {
+            let p = x * 4
+            diffAcc[x] += abs(Int(oRow[p]) - Int(nRow[p]))
+                + abs(Int(oRow[p + 1]) - Int(nRow[p + 1]))
+                + abs(Int(oRow[p + 2]) - Int(nRow[p + 2]))
+            if let pRow {
+                vertAcc[x] += abs(Int(oRow[p]) - Int(pRow[p]))
+                    + abs(Int(oRow[p + 1]) - Int(pRow[p + 1]))
+                    + abs(Int(oRow[p + 2]) - Int(pRow[p + 2]))
+            }
+        }
+        prevRow = y
+        sampleCount += 1
+        y += step
+    }
+    guard sampleCount >= 8 else { return nil }
+
+    let diffDenom = Double(sampleCount * 3)
+    let vertDenom = Double(max(1, sampleCount - 1) * 3)
+    var meanDiff = [Double](repeating: 0, count: sampleWidth)
+    var isStatic = [Bool](repeating: false, count: sampleWidth)
+    var isStaticTextured = [Bool](repeating: false, count: sampleWidth)
+    var isMoving = [Bool](repeating: false, count: sampleWidth)
+    var totalMoving = 0
+    var totalStaticTextured = 0
+    for x in defaultSampleColumns {
+        let md = Double(diffAcc[x]) / diffDenom
+        let vv = Double(vertAcc[x]) / vertDenom
+        meanDiff[x] = md
+        if md < 1.2 {
+            isStatic[x] = true
+            if vv >= 3.5 {
+                isStaticTextured[x] = true
+                totalStaticTextured += 1
+            }
+        } else if md >= 2.0 {
+            isMoving[x] = true
+            totalMoving += 1
+        }
+    }
+    // 必须同时具备足够的运动列与实质性的有纹理静止侧栏，才启动分栏隔离。
+    guard totalMoving >= 10, totalStaticTextured >= 6 else { return nil }
+
+    var isBarrier = [Bool](repeating: false, count: sampleWidth)
+    var x = defaultSampleColumns.lowerBound
+    while x < defaultSampleColumns.upperBound {
+        if !isStatic[x] {
+            x += 1
+            continue
+        }
+        let segStart = x
+        var texturedInSeg = 0
+        while x < defaultSampleColumns.upperBound && isStatic[x] {
+            if isStaticTextured[x] { texturedInSeg += 1 }
+            x += 1
+        }
+        let segEnd = x
+        let touchesEdge = (segStart == defaultSampleColumns.lowerBound || segEnd == defaultSampleColumns.upperBound)
+        if texturedInSeg >= 2 && (segEnd - segStart >= 4 || touchesEdge) {
+            for bx in segStart..<segEnd { isBarrier[bx] = true }
+        }
+    }
+
+    var bestRange: Range<Int>?
+    var bestMoving = 0
+    x = defaultSampleColumns.lowerBound
+    while x < defaultSampleColumns.upperBound {
+        if isBarrier[x] {
+            x += 1
+            continue
+        }
+        let paneStart = x
+        while x < defaultSampleColumns.upperBound && !isBarrier[x] { x += 1 }
+        let paneEnd = x
+        // 紧贴静止侧栏屏障的空白/静止边缘向内收紧，保留最多 1 列边界余量。
+        var trimL = paneStart
+        while trimL < paneEnd && isStatic[trimL] { trimL += 1 }
+        var trimR = paneEnd
+        while trimR > trimL && isStatic[trimR - 1] { trimR -= 1 }
+        if trimL > paneStart { trimL -= 1 }
+        if trimR < paneEnd { trimR += 1 }
+        guard trimR > trimL else { continue }
+        var paneMoving = 0
+        for px in trimL..<trimR where isMoving[px] { paneMoving += 1 }
+        if paneMoving > bestMoving || (paneMoving == bestMoving && (trimR - trimL) > (bestRange?.count ?? 0)) {
+            bestMoving = paneMoving
+            bestRange = trimL..<trimR
+        }
+    }
+
+    guard let range = bestRange,
+          range.count >= 18,
+          range.count <= defaultSampleColumns.count - 8,
+          bestMoving >= 10,
+          bestMoving * 10 >= totalMoving * 7 else { return nil }
+
+    var outsideStaticTextured = 0
+    for cx in defaultSampleColumns where !range.contains(cx) && isStaticTextured[cx] {
+        outsideStaticTextured += 1
+    }
+    guard outsideStaticTextured >= 6 else { return nil }
+    return range
+}
+
+private func matchInColumns(
+    _ o: UnsafePointer<UInt8>, _ n: UnsafePointer<UInt8>,
+    height: Int, wantReverse: Bool,
+    effTop: Int, effBottom: Int,
+    cols: Range<Int>,
+    requireEdgesAgree: Bool
+) -> (forward: Int?, reverse: Int?, confirmedByRows: Bool, stat: (raw: Double, trimmed: Double)) {
+    let bodyH = max(1, height - effTop - effBottom)
+    let maxShift = height - max(32, height / 20)
+    let rows = effTop..<(height - effBottom)
+    let voted = distinctRowShift(o, n, rows: rows, maxShift: min(maxShift, bodyH - max(24, bodyH / 20)), cols: cols)
+    if let shift = voted, edgesAgree(o, n, rows: rows, shift: shift, cols: cols) {
+        return (shift > 0 ? shift : nil, shift < 0 && wantReverse ? -shift : nil, true, (Double.infinity, Double.infinity))
+    }
+    let stat = stationaryErrors(o, n, height: height, topInset: effTop, bottomInset: effBottom, cols: cols)
+    if stat.raw < 0.6 { return (0, wantReverse ? 0 : nil, false, stat) }
+    var fwdHit: MatchCandidateResult?
+    var revHit: MatchCandidateResult?
+    if maxShift <= 64 {
+        let all = Array(1...maxShift)
+        fwdHit = evaluateCandidatesDetailed(o, n, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom, cols: cols)
+        let needRev = wantReverse || fwdHit != nil || stat.trimmed < 0.6
+        revHit = needRev ? evaluateCandidatesDetailed(n, o, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom, cols: cols) : nil
+    } else {
+        // 无论自动还是手动，单次 FFT 都顺便计算反向（仅多一次 O(H) 能量累加，远小于重做 FFT）。
+        let (fwdCands, revCands) = fftShortlistPair(o, n, height: height, maxShift: maxShift, wantReverse: true, topInset: effTop, bottomInset: effBottom, cols: cols)
+        fwdHit = evaluateCandidatesDetailed(o, n, height: height, stationary: stat.raw, candidates: fwdCands, topInset: effTop, bottomInset: effBottom, cols: cols)
+        let needRev = wantReverse || fwdHit != nil || stat.trimmed < 0.6
+        revHit = needRev ? evaluateCandidatesDetailed(n, o, height: height, stationary: stat.raw, candidates: revCands, topInset: effTop, bottomInset: effBottom, cols: cols) : nil
+    }
+
+    // 纹理稀少时仍可由 FFT 定位，但不能推翻明确的行投票，或只凭一小块
+    // 相似的空白/边框大幅裁图。先独立复核，再对称处理两个方向的冲突。
+    func plausible(_ shift: Int) -> Bool {
+        if let voted, voted != shift { return false }
+        return (!requireEdgesAgree && abs(shift) < bodyH / 4) || edgesAgree(o, n, rows: rows, shift: shift, cols: cols)
+    }
+    if let f = fwdHit, !plausible(f.shift) { fwdHit = nil }
+    if let r = revHit, !plausible(-r.shift) { revHit = nil }
+    if let f = fwdHit, let r = revHit {
+        func dominates(_ a: MatchCandidateResult, _ b: MatchCandidateResult) -> Bool {
+            (a.overlap >= b.overlap * 2 && a.overlap >= bodyH / 3 && a.score <= b.score + 0.5) ||
+            (a.score < 1 && b.score > a.score * 3 + 1 && a.overlap >= b.overlap)
+        }
+        if dominates(f, r) { revHit = nil }
+        else if dominates(r, f) { fwdHit = nil }
+    }
+
+    let fwd = fwdHit?.shift
+    var rev = revHit?.shift
+    // 未命中正向真实滚动且正文 90% 行完全静止（仅 ≤10% 局部区域有悬浮按钮淡出或 1–8px 触底微抖动），判定为未滚动。
+    if fwd == nil && stat.trimmed < 0.6 && (rev == nil || rev! <= 8) {
+        return (0, wantReverse ? 0 : nil, false, stat)
+    }
+    if !wantReverse && fwd == nil { rev = nil }
+    return (fwd, rev, false, stat)
+}
+
 /// 历史锚点必须有大面积可复核的重叠，静止判定本身不能证明是同一页。
 func anchorMatches(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int,
                    topInset: Int, bottomInset: Int) -> Bool {
@@ -755,73 +948,53 @@ func anchorMatches(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int,
     guard body - abs(shift) >= max(48, body / 3) else { return false }
     return old.withUnsafeBufferPointer { a in
         new.withUnsafeBufferPointer { b in
-            edgesAgree(a.baseAddress!, b.baseAddress!, rows: top..<(height - bottom), shift: shift)
+            let rows = top..<(height - bottom)
+            if edgesAgree(a.baseAddress!, b.baseAddress!, rows: rows, shift: shift) {
+                return true
+            }
+            if shift != 0,
+               let activeCols = detectActiveScrollColumns(a.baseAddress!, b.baseAddress!, height: height, topInset: top, bottomInset: bottom) {
+                return edgesAgree(a.baseAddress!, b.baseAddress!, rows: rows, shift: shift, cols: activeCols)
+            }
+            return false
         }
     }
 }
 
-/// 正反方向共用正文特征和一次 FFT：
+/// 正反方向共用正文特征和一次 FFT，并附带可能触发的活跃滚动列区间（供浮层与周期剥离避开静态侧栏）：
 /// - `wantReverse == true` 时（手动模式或回退探测）：零额外 FFT 开销产出双向结果；
 /// - `wantReverse == false` 时（自动模式正常步进）：仅在正向命中后按需补算反向用于周期内容消歧；
 /// - `topInset` / `bottomInset`：已知的顶/底固定栏高度，匹配与静止判定均避开固定栏区域。
-func displacementPair(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0) -> (forward: Int?, reverse: Int?, confirmedByRows: Bool) {
-    guard height > 32, old.count == new.count, old.count == height * sampleWidth * 4 else { return (nil, nil, false) }
+func displacementPairDetailed(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0) -> (forward: Int?, reverse: Int?, confirmedByRows: Bool, activeColumns: Range<Int>?) {
+    guard height > 32, old.count == new.count, old.count == height * sampleWidth * 4 else { return (nil, nil, false, nil) }
     let (effTop, effBottom) = clampedBodyInsets(height: height, topInset: topInset, bottomInset: bottomInset)
-    let bodyH = max(1, height - effTop - effBottom)
     return old.withUnsafeBufferPointer { oldBuf in
         new.withUnsafeBufferPointer { newBuf in
             let o = oldBuf.baseAddress!
             let n = newBuf.baseAddress!
-            let maxShift = height - max(32, height / 20)
-            let rows = effTop..<(height - effBottom)
-            let voted = distinctRowShift(o, n, rows: rows, maxShift: min(maxShift, bodyH - max(24, bodyH / 20)))
-            if let shift = voted, edgesAgree(o, n, rows: rows, shift: shift) {
-                return shift > 0 ? (shift, nil, true) : (nil, wantReverse ? -shift : nil, true)
+            let full = matchInColumns(o, n, height: height, wantReverse: wantReverse, effTop: effTop, effBottom: effBottom, cols: defaultSampleColumns, requireEdgesAgree: false)
+            if full.forward != nil || full.reverse != nil || full.stat.raw < 0.6 || full.stat.trimmed < 0.6 {
+                return (full.forward, full.reverse, full.confirmedByRows, nil)
             }
-            let stat = stationaryErrors(o, n, height: height, topInset: effTop, bottomInset: effBottom)
-            if stat.raw < 0.6 { return (0, wantReverse ? 0 : nil, false) }
-            var fwdHit: MatchCandidateResult?
-            var revHit: MatchCandidateResult?
-            if maxShift <= 64 {
-                let all = Array(1...maxShift)
-                fwdHit = evaluateCandidatesDetailed(o, n, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom)
-                let needRev = wantReverse || fwdHit != nil || stat.trimmed < 0.6
-                revHit = needRev ? evaluateCandidatesDetailed(n, o, height: height, stationary: stat.raw, candidates: all, topInset: effTop, bottomInset: effBottom) : nil
-            } else {
-                // 无论自动还是手动，单次 FFT 都顺便计算反向（仅多一次 O(H) 能量累加，远小于重做 FFT）。
-                let (fwdCands, revCands) = fftShortlistPair(o, n, height: height, maxShift: maxShift, wantReverse: true, topInset: effTop, bottomInset: effBottom)
-                fwdHit = evaluateCandidatesDetailed(o, n, height: height, stationary: stat.raw, candidates: fwdCands, topInset: effTop, bottomInset: effBottom)
-                let needRev = wantReverse || fwdHit != nil || stat.trimmed < 0.6
-                revHit = needRev ? evaluateCandidatesDetailed(n, o, height: height, stationary: stat.raw, candidates: revCands, topInset: effTop, bottomInset: effBottom) : nil
+            // 全宽匹配失败时，检查是否因选区包含大面积静止侧栏（如全屏多栏应用）拉爆误差；
+            // 仅在检出明确静止侧栏与集中滚动主栏时做严格边缘复核的局部列匹配。
+            guard let activeCols = detectActiveScrollColumns(o, n, height: height, topInset: effTop, bottomInset: effBottom) else {
+                return (nil, nil, false, nil)
             }
-
-            // 纹理稀少时仍可由 FFT 定位，但不能推翻明确的行投票，或只凭一小块
-            // 相似的空白/边框大幅裁图。先独立复核，再对称处理两个方向的冲突。
-            func plausible(_ shift: Int) -> Bool {
-                if let voted, voted != shift { return false }
-                return abs(shift) < bodyH / 4 || edgesAgree(o, n, rows: rows, shift: shift)
+            let scoped = matchInColumns(o, n, height: height, wantReverse: wantReverse, effTop: effTop, effBottom: effBottom, cols: activeCols, requireEdgesAgree: true)
+            let hasPositiveForward = (scoped.forward ?? 0) > 0
+            let hasPositiveReverse = (scoped.reverse ?? 0) > 0
+            guard hasPositiveForward || hasPositiveReverse else {
+                return (nil, nil, false, nil)
             }
-            if let f = fwdHit, !plausible(f.shift) { fwdHit = nil }
-            if let r = revHit, !plausible(-r.shift) { revHit = nil }
-            if let f = fwdHit, let r = revHit {
-                func dominates(_ a: MatchCandidateResult, _ b: MatchCandidateResult) -> Bool {
-                    (a.overlap >= b.overlap * 2 && a.overlap >= bodyH / 3 && a.score <= b.score + 0.5) ||
-                    (a.score < 1 && b.score > a.score * 3 + 1 && a.overlap >= b.overlap)
-                }
-                if dominates(f, r) { revHit = nil }
-                else if dominates(r, f) { fwdHit = nil }
-            }
-
-            let fwd = fwdHit?.shift
-            var rev = revHit?.shift
-            // 未命中正向真实滚动且正文 90% 行完全静止（仅 ≤10% 局部区域有悬浮按钮淡出或 1–8px 触底微抖动），判定为未滚动。
-            if fwd == nil && stat.trimmed < 0.6 && (rev == nil || rev! <= 8) {
-                return (0, wantReverse ? 0 : nil, false)
-            }
-            if !wantReverse && fwd == nil { rev = nil }
-            return (fwd, rev, false)
+            return (scoped.forward, scoped.reverse, scoped.confirmedByRows, activeCols)
         }
     }
+}
+
+func displacementPair(_ old: [UInt8], _ new: [UInt8], height: Int, wantReverse: Bool, topInset: Int = 0, bottomInset: Int = 0) -> (forward: Int?, reverse: Int?, confirmedByRows: Bool) {
+    let result = displacementPairDetailed(old, new, height: height, wantReverse: wantReverse, topInset: topInset, bottomInset: bottomInset)
+    return (result.forward, result.reverse, result.confirmedByRows)
 }
 
 /// 0 为未变化，nil 为无法可靠匹配；失败时不能跳过缺失内容继续追加。
@@ -853,7 +1026,7 @@ func displacement(_ old: [UInt8], _ new: [UInt8], height: Int, topInset: Int = 0
 
 /// 辅助计算给定整帧位移 d 时的全重叠区 90 分位误差（供 repeatedTailLength 做整帧防误剥校验）。
 /// 避开已知顶/底固定栏，避免底部输入框拉高原始位移误差而诱发误剥。
-private func fullOverlapScore(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, shift d: Int, topInset: Int = 0, bottomInset: Int = 0) -> Double {
+private func fullOverlapScore(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<UInt8>, height: Int, shift d: Int, topInset: Int = 0, bottomInset: Int = 0, cols: Range<Int> = defaultSampleColumns) -> Double {
     let minRow = max(4, topInset)
     let limit = height - d - max(4, bottomInset)
     guard d >= 0, limit > minRow + 8 else { return .infinity }
@@ -862,8 +1035,8 @@ private func fullOverlapScore(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
     let rowStep = max(1, (limit - minRow) / 90)
     var row = minRow
     while row < limit {
-        if rowDetailPtr(new, row) > 12 {
-            errors.append(rowErrorPtr(old, row + d, new, row))
+        if rowDetailPtr(new, row, cols: cols) > 12 {
+            errors.append(rowErrorPtr(old, row + d, new, row, cols: cols))
         }
         row += rowStep
     }
@@ -878,7 +1051,7 @@ private func fullOverlapScore(_ old: UnsafePointer<UInt8>, _ new: UnsafePointer<
 /// 位移匹配在近似周期内容（信息流卡片）上可能多走一个周期：d' = d_true + C。
 /// 此时待追加正文条带（位于底部固定栏之上、长度 shift 行）的开头 δ = C 行与参考帧对应正文末尾 δ 行
 /// 是同一段文档内容。返回重复段长度 δ；0 表示条带确属新内容，不应剥离。
-func repeatedTailLength(_ data: [UInt8], _ reference: [UInt8], height: Int, shift: Int, topInset: Int = 0, bottomInset: Int = 0) -> Int {
+func repeatedTailLength(_ data: [UInt8], _ reference: [UInt8], height: Int, shift: Int, topInset: Int = 0, bottomInset: Int = 0, cols: Range<Int> = defaultSampleColumns) -> Int {
     guard shift >= 12, shift < height, height > 32,
           data.count == reference.count, data.count == height * sampleWidth * 4 else { return 0 }
     let (effTop, effBottom) = clampedBodyInsets(height: height, topInset: topInset, bottomInset: bottomInset)
@@ -894,12 +1067,12 @@ func repeatedTailLength(_ data: [UInt8], _ reference: [UInt8], height: Int, shif
                 let block = min(delta, 24, shift)
                 // 条带至少一半行要有真实细节；整段空白或分隔带不能当重复证据。
                 var textured = 0
-                for i in 0..<block where rowDetailPtr(dPtr, bodyEnd - shift + i) > 12 { textured += 1 }
+                for i in 0..<block where rowDetailPtr(dPtr, bodyEnd - shift + i, cols: cols) > 12 { textured += 1 }
                 if textured >= block / 2 {
                     var sum = 0.0
                     var rejected = false
                     for i in 0..<block {
-                        sum += rowErrorPtr(rPtr, bodyEnd - delta + i, dPtr, bodyEnd - shift + i)
+                        sum += rowErrorPtr(rPtr, bodyEnd - delta + i, dPtr, bodyEnd - shift + i, cols: cols)
                         if sum > 2.5 * Double(block) { rejected = true; break } // 和单调增，最终均值必然超阈
                     }
                     if !rejected, sum / Double(block) < 2.5 {
@@ -907,12 +1080,12 @@ func repeatedTailLength(_ data: [UInt8], _ reference: [UInt8], height: Int, shif
                         // 必须在纯正文重叠区高度吻合（误差 < 5 且不差于原 shift）。
                         // 避免因空行或竖向分隔线误删正文。
                         let orig = originalScore ?? {
-                            let s = fullOverlapScore(rPtr, dPtr, height: height, shift: shift, topInset: effTop, bottomInset: effBottom)
+                            let s = fullOverlapScore(rPtr, dPtr, height: height, shift: shift, topInset: effTop, bottomInset: effBottom, cols: cols)
                             originalScore = s
                             return s
                         }()
                         let dNew = shift - delta
-                        let corrected = fullOverlapScore(rPtr, dPtr, height: height, shift: dNew, topInset: effTop, bottomInset: effBottom)
+                        let corrected = fullOverlapScore(rPtr, dPtr, height: height, shift: dNew, topInset: effTop, bottomInset: effBottom, cols: cols)
                         if corrected < 5.0 && corrected <= orig + 0.25 {
                             return delta
                         }
@@ -975,7 +1148,7 @@ func appendFrame(_ image: CGImage, shift: Int, parts: inout [CGImage]) -> Bool {
 /// 2. 若已检出底部栏，在其顶边上方 96px 缝隙内继续探测“紧邻底栏的孤立悬浮按钮”（如聊天输入框上方的居中「↓」圆钮）：
 ///    要求横向连续静态团块 ≥ 2 采样列、连续 ≥ 3 行、且具有封闭上边界（按钮自身高度 ≤ 110px），
 ///    既能把遮挡文字的小圆钮纳入底部避让，又不会误伤贯穿正文的表格竖线。
-func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int) -> Int {
+func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int, cols: Range<Int> = defaultSampleColumns) -> Int {
     guard shift > 0, shift < height, height > 48,
           old.count == new.count, old.count == height * sampleWidth * 4 else { return 0 }
     let maxScan = min(height / 3, min(440, height - shift))
@@ -996,7 +1169,7 @@ func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int
                 var curContig = 0
                 var maxContig = 0
                 var scrollHits = 0
-                for x in 4..<(sampleWidth - 4) {
+                for x in cols.lowerBound..<cols.upperBound {
                     let p = rowOff + x * 4
                     let mp = movedOff + x * 4
                     let staticDiff = max(abs(Int(o[p]) - Int(n[p])),
@@ -1099,7 +1272,7 @@ func detectBottomOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int
 
 /// 检测视口顶部固定栏（如标题栏、导航栏、标签栏）占据的高度（像素行）。
 /// 从视口顶边向下扫描，一旦遇到连续 6 行随滚动移动的正文行即立刻停止，绝不跨过正文误报表格竖线。
-func detectTopOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int) -> Int {
+func detectTopOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int, cols: Range<Int> = defaultSampleColumns) -> Int {
     guard shift > 0, shift < height, height > 48,
           old.count == new.count, old.count == height * sampleWidth * 4 else { return 0 }
     let maxScan = min(height / 5, min(240, height - shift))
@@ -1116,7 +1289,7 @@ func detectTopOverlay(_ old: [UInt8], _ new: [UInt8], height: Int, shift: Int) -
                 let movedOff = (y + shift) * rowStride
                 var overlayHits = 0
                 var scrollHits = 0
-                for x in 4..<(sampleWidth - 4) {
+                for x in cols.lowerBound..<cols.upperBound {
                     let p = rowOff + x * 4
                     let mp = movedOff + x * 4
                     let staticDiff = max(abs(Int(o[p]) - Int(n[p])),

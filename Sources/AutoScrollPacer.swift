@@ -59,6 +59,9 @@ struct AutoScrollPacer {
     static let legacyPaceDefaultsKey = "legacyAutoScrollPace"
     /// 稳妥档（≤ 37.5%）不升档，始终保留原 180/80 节奏。
     static let safePresetCeilingFraction = 0.375
+    /// 同一最高水位下允许“失配 → 回退归位/回滚（零净推进）”的最多轮次；
+    /// 达到上限立即熔断，彻底杜绝“下滚失配 → 退回原点命中 unchanged → 重置 attempts → 再下滚”的无限循环。
+    static let maxStalledRecoveryCycles = 2
 
     var recovery: ScrollRecovery
     var lastSentFraction: Double?
@@ -77,6 +80,8 @@ struct AutoScrollPacer {
     var postScrollWaitNs: UInt64 = PaceTier.initial.postScrollWaitNs
     var seqBeforeScroll: UInt64?
     var scrollSentNs: UInt64?
+    var highWaterMarkHeight = 0
+    var stalledRecoveryCycles = 0
 
     init(scrollFraction: Double, legacyPace: Bool = false) {
         self.recovery = ScrollRecovery(fraction: scrollFraction)
@@ -84,6 +89,30 @@ struct AutoScrollPacer {
         if legacyPace || scrollFraction <= Self.safePresetCeilingFraction {
             self.maxTier = .initial
         }
+    }
+
+    /// 推进突破历史最高水位时刷新水位线并清零停滞回退计数。
+    mutating func recordHeightProgress(_ totalHeight: Int) {
+        if totalHeight > highWaterMarkHeight {
+            highWaterMarkHeight = totalHeight
+            stalledRecoveryCycles = 0
+        }
+    }
+
+    /// 自动回退期间落回原点（`.refreshedTail`）或旧位置（`.rolledBack`）且未突破高水位时调用：
+    /// 按实际发送步长缩减下一轮步长并累计停滞轮次；返回 `true` 表示已达熔断上限，应停止自动滚屏并转手动。
+    mutating func recordRecoveryStall(currentHeight: Int) -> Bool {
+        if let sent = lastSentFraction, sent > 0.05 {
+            recovery.fraction = min(recovery.fraction, sent)
+        }
+        recovery.recovered()
+        if currentHeight > highWaterMarkHeight {
+            highWaterMarkHeight = currentHeight
+            stalledRecoveryCycles = 0
+            return false
+        }
+        stalledRecoveryCycles += 1
+        return stalledRecoveryCycles >= Self.maxStalledRecoveryCycles
     }
 
     /// 回退、周期冲突、无位移或尾帧刷新均中断连续合格计数。

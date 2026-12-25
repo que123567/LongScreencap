@@ -688,6 +688,7 @@ extension App {
                         failures = 0
                         unstable = 0
                         pacer = AutoScrollPacer(scrollFraction: scrollFraction, legacyPace: legacyPace)
+                        pacer.recordHeightProgress(overallTotalHeight)
                     }
                     if capturing, let targetApp, NSWorkspace.shared.frontmostApplication?.processIdentifier != targetApp.processIdentifier {
                         unregisterStopHotkeys()
@@ -828,11 +829,13 @@ extension App {
                     switch outcome {
                     case .started:
                         outcomeTag = "started"
+                        pacer.recordHeightProgress(overallTotalHeight)
                         Log.write("first frame \(image.width)x\(image.height)")
                     case .appended(let d, let top, let bottom):
                         outcomeTag = "append(\(d))"
                         Log.write("append d=\(d) top=\(top) overlay=\(bottom) total=\(overallTotalHeight)")
                         if sessionAutomatic {
+                            pacer.recordHeightProgress(overallTotalHeight)
                             pacer.calibrateAfterForwardStep(
                                 shift: d, viewportHeight: image.height,
                                 topInset: stitcher.topInset, bottomInset: stitcher.bottomInset,
@@ -849,7 +852,23 @@ extension App {
                         outcomeTag = "rewind(\(applied))"
                         Log.write("rewind r=\(applied) viaAnchor=\(viaAnchor) total=\(overallTotalHeight)")
                         unchanged = 0
-                        if sessionAutomatic { pacer.slowDownForRecovery(capMaxTier: !wasRecovering) }
+                        if sessionAutomatic {
+                            pacer.slowDownForRecovery(capMaxTier: !wasRecovering)
+                            if wasRecovering && pacer.recordRecoveryStall(currentHeight: overallTotalHeight) {
+                                failures = 0
+                                cachedStitchedImage = nil
+                                updateCaptureProgress()
+                                if let metrics = snapshotMetrics {
+                                    Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: outcomeTag, metrics: metrics, stitchMs: stitchMs, activeStepMs: activeStepMs, padMs: 0))
+                                }
+                                Log.write("auto recovery stalled after \(pacer.stalledRecoveryCycles) cycles at height=\(overallTotalHeight) via rewind; switching to manual")
+                                didAutoFallbackToManual = true
+                                switchToManualDuringCapture()
+                                updateCaptureBorderWarning("自动重试未推进 · 已转手动")
+                                setStatus("自动重试未推进，已临时转手动 · 请手动滚动或 Esc 完成")
+                                continue
+                            }
+                        }
                     case .aboveStart:
                         failures = 0
                         updateCaptureBorderWarning(nil)
@@ -863,20 +882,42 @@ extension App {
                         outcomeTag = "unchanged"
                         cachedStitchedImage = nil
                         if sessionAutomatic { pacer.recordNonForwardStep() }
-                        unchanged = wasRecovering ? 0 : unchanged + 1
-                        let limit = (snapshotMetrics?.receivedNewFrame == false) ? 4 : (stitcher.partCount > 1 ? 5 : 6)
-                        if sessionAutomatic && unchanged >= limit {
-                            if let metrics = snapshotMetrics {
-                                Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: outcomeTag, metrics: metrics, stitchMs: stitchMs, activeStepMs: activeStepMs, padMs: 0))
+                        if sessionAutomatic && wasRecovering {
+                            let shouldAbort = pacer.recordRecoveryStall(currentHeight: overallTotalHeight)
+                            if shouldAbort {
+                                failures = 0
+                                if let metrics = snapshotMetrics {
+                                    Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: outcomeTag, metrics: metrics, stitchMs: stitchMs, activeStepMs: activeStepMs, padMs: 0))
+                                }
+                                Log.write("auto recovery stalled after \(pacer.stalledRecoveryCycles) cycles at height=\(overallTotalHeight) via unchanged; switching to manual")
+                                didAutoFallbackToManual = true
+                                switchToManualDuringCapture()
+                                if hasEffectiveStitchedDisplacement {
+                                    updateCaptureBorderWarning("自动重试未推进 · 已转手动")
+                                    setStatus("自动重试未推进，已临时转手动 · 请手动滚动或 Esc 完成")
+                                } else {
+                                    updateCaptureBorderWarning("无法自动匹配 · 已转手动")
+                                    setStatus("无法自动匹配，已临时转手动 · 请慢滚或 Esc 重框正文")
+                                }
+                                continue
                             }
-                            if hasEffectiveStitchedDisplacement {
-                                stopReason = "已滚到底部，自动结束"
-                            } else {
-                                // 区域完全未发生滚动位移：静默丢弃单帧废图并仅弹 Toast 提示，不弹无意义预览或点亮未导出蓝点。
-                                stopReason = "区域未发生滚动，请确认选中的是可滚动内容"
-                                discardPending = true
+                            unchanged = 0
+                        } else {
+                            unchanged += 1
+                            let limit = (snapshotMetrics?.receivedNewFrame == false) ? 4 : (stitcher.partCount > 1 ? 5 : 6)
+                            if sessionAutomatic && unchanged >= limit {
+                                if let metrics = snapshotMetrics {
+                                    Log.write(Self.formatAutoStepLog(tier: pacer.tier.label, outcome: outcomeTag, metrics: metrics, stitchMs: stitchMs, activeStepMs: activeStepMs, padMs: 0))
+                                }
+                                if hasEffectiveStitchedDisplacement {
+                                    stopReason = "已滚到底部，自动结束"
+                                } else {
+                                    // 区域完全未发生滚动位移：静默丢弃单帧废图并仅弹 Toast 提示，不弹无意义预览或点亮未导出蓝点。
+                                    stopReason = "区域未发生滚动，请确认选中的是可滚动内容"
+                                    discardPending = true
+                                }
+                                finish(); break
                             }
-                            finish(); break
                         }
                     case .periodicConflict, .noMatch:
                         failures += 1
@@ -912,8 +953,13 @@ extension App {
                             } else {
                                 didAutoFallbackToManual = true
                                 switchToManualDuringCapture()
-                                updateCaptureBorderWarning("已转手动 · 向上稍退恢复重叠")
-                                setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 完成")
+                                if hasEffectiveStitchedDisplacement {
+                                    updateCaptureBorderWarning("已转手动 · 向上稍退恢复重叠")
+                                    setStatus("已临时转手动 · 向上稍退恢复重叠 · Esc 完成")
+                                } else {
+                                    updateCaptureBorderWarning("无法自动匹配 · 已转手动")
+                                    setStatus("无法自动匹配，已临时转手动 · 请慢滚或 Esc 重框正文")
+                                }
                             }
                         } else {
                             setStatus("等待画面稳定 · Esc 完成")

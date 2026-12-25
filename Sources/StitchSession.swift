@@ -114,14 +114,15 @@ struct StitchSession {
         currentOffset: Int,
         allowAnchorRecovery: Bool
     ) -> FrameAnalysis {
-        let pair = displacementPair(reference, data, height: height, wantReverse: wantReverse, topInset: topInset, bottomInset: bottomInset)
+        let pair = displacementPairDetailed(reference, data, height: height, wantReverse: wantReverse, topInset: topInset, bottomInset: bottomInset)
+        let activeCols = pair.activeColumns ?? defaultSampleColumns
         var effective = pair.forward
         var steps: [(Int, Int)] = []
         let hasReverseConflict = (pair.reverse ?? 0) > 0
         if !pair.confirmedByRows, !hasReverseConflict, let m = effective, m >= 12 {
             var d = m, peels = 0
             while peels < 3 {
-                let delta = repeatedTailLength(data, reference, height: height, shift: d, topInset: topInset, bottomInset: bottomInset)
+                let delta = repeatedTailLength(data, reference, height: height, shift: d, topInset: topInset, bottomInset: bottomInset, cols: activeCols)
                 if delta == 0 { break }
                 steps.append((delta, d))
                 d -= delta
@@ -134,8 +135,8 @@ struct StitchSession {
         let overlay: Int
         let topOverlay: Int
         if !hasReverseConflict, let d = effective, d > 0 {
-            overlay = detectBottomOverlay(reference, data, height: height, shift: d)
-            topOverlay = detectTopOverlay(reference, data, height: height, shift: d)
+            overlay = detectBottomOverlay(reference, data, height: height, shift: d, cols: activeCols)
+            topOverlay = detectTopOverlay(reference, data, height: height, shift: d, cols: activeCols)
         } else {
             overlay = 0
             topOverlay = 0
